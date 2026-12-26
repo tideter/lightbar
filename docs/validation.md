@@ -1,5 +1,21 @@
 # Lightbar 0.3.0 validation
 
+## Lightbar 0.3.1 follow-up
+
+The Windows x64 build passed 197 unit tests, with four upstream tests ignored. Windows testing imported the 12 Explorer pins in their saved order and confirmed that the permanent taskbar settles at the monitor's bottom edge. The Start and Search controls remain at the leading edge even when application icons are centered.
+
+Sonora displayed its media footer at its imported pin position. In a separate silent Windows media session, each footer button delivered the expected Previous, Play, Pause or Next event. Opening previews uses the Windows media session service on demand, and Lightbar releases the playback update subscription when the preview closes.
+
+| Idle with the same 12 pins and glow off | 0.3.0 | 0.3.1 |
+| --- | ---: | ---: |
+| Taskbar private working set | 7.44 MiB | 7.12 MiB |
+| Taskbar private committed memory | 10.98 MiB | 10.71 MiB |
+| Taskbar total working set | 48.71 MiB | 45.85 MiB |
+| Taskbar CPU time per second | 3.50 ms | 2.92 ms |
+| GPU Engine utilization attributed to the taskbar PID | 0.00% | 0.00% |
+
+These Windows x64 release builds were measured for about 40 and 43 seconds respectively, with thumbnail previews closed. The portable ZIP and setup extraction produced matching application binaries and license files.
+
 ## Idle benchmark
 
 Measured on Windows 11 Pro build 26300 on the same desktop, using x64 Rust release builds of SauerExe/lightbar at 05e3ef9 and this fork. Each matched run used a fresh Lightbar data directory, disabled glow, waited 8 seconds for startup, and recorded 15 samples across approximately 47 seconds. The Settings app was closed. Alt+Tab, the CPU display and image animations were idle.

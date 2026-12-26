@@ -16,6 +16,7 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use crate::preview_media::{self, Action};
 use crate::util::*;
 
 const TIMER_HIDE: usize = 1;
@@ -27,6 +28,8 @@ const MAX_H: i32 = 150;
 const MIN_W: i32 = 160;
 const PAD: i32 = 8;
 const TITLE_H: i32 = 28;
+const MEDIA_H: i32 = 36;
+const ALL_ACTIONS: usize = preview_media::PREVIOUS | preview_media::TOGGLE | preview_media::NEXT;
 
 static HWND_PREVIEW: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
@@ -50,6 +53,12 @@ struct State {
     icons: HFONT,
     mouse: (i32, i32),
     tracking: bool,
+    Anchor: RECT,
+    Width: i32,
+    ContentHeight: i32,
+    MediaTicket: u32,
+    MediaWanted: bool,
+    MediaFlags: usize,
 }
 
 thread_local! {
@@ -73,7 +82,7 @@ pub fn visible() -> bool {
 }
 
 /// Vorschau für die Fenster `targets` neben `anchor` (Button, Bildschirmkoordinaten).
-pub unsafe fn show(targets: &[HWND], icon: HICON, anchor: RECT, dpi: u32) {
+pub unsafe fn show(targets: &[HWND], icon: HICON, anchor: RECT, dpi: u32, Media: Option<preview_media::Identity>) {
     let h = hwnd();
     let targets: Vec<HWND> = targets.iter().copied().filter(|&t| IsWindow(t) != 0).collect();
     if h.is_null() || targets.is_empty() {
@@ -84,6 +93,7 @@ pub unsafe fn show(targets: &[HWND], icon: HICON, anchor: RECT, dpi: u32) {
     if visible() && same {
         return;
     }
+    StopMedia();
     release_thumbs();
 
     // Viele Fenster: erst kleinere Miniaturen, dann mehrere Reihen – und notfalls
@@ -100,7 +110,8 @@ pub unsafe fn show(targets: &[HWND], icon: HICON, anchor: RECT, dpi: u32) {
     let mut max_w = px(dpi, MAX_W).min(fit);
     let mut max_h = px(dpi, MAX_H) * max_w / px(dpi, MAX_W);
     let chrome = pad + title_h + pad / 2 + pad;
-    let fit_h = ((room_h - px(dpi, 16)) / rows - chrome).max(px(dpi, 24));
+    let FooterRoom = if Media.is_some() { px(dpi, MEDIA_H) } else { 0 };
+    let fit_h = ((room_h - px(dpi, 16) - FooterRoom) / rows - chrome).max(px(dpi, 24));
     if max_h > fit_h {
         max_w = (max_w * fit_h / max_h).max(px(dpi, 32));
         max_h = fit_h;
@@ -157,7 +168,12 @@ pub unsafe fn show(targets: &[HWND], icon: HICON, anchor: RECT, dpi: u32) {
     let w = cell_w * cols;
     let hgt = row_h * rows;
 
-    with(|s| {
+    let Ticket = with(|s| {
+        s.mouse = (-1, -1);
+        s.Anchor = anchor;
+        s.Width = w;
+        s.ContentHeight = hgt;
+        s.MediaWanted = Media.is_some();
         if s.dpi != dpi {
             DeleteObject(s.font);
             DeleteObject(s.icons);
@@ -173,11 +189,13 @@ pub unsafe fn show(targets: &[HWND], icon: HICON, anchor: RECT, dpi: u32) {
             DestroyIcon(old);
         }
         s.items = items;
+        s.MediaTicket
     });
 
     let (x, y) = crate::display::place_near(anchor, w, hgt, px(dpi, 8), crate::display::Along::Center);
     // Beim Wechsel zwischen Buttons nur verschieben, sonst einblenden.
     if visible() {
+        crate::anim::Finish(h);
         SetWindowPos(h, HWND_TOPMOST, x, y, w, hgt, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     } else {
         crate::anim::pop_in(h, x, y, w, hgt, crate::display::pop_offset(px(dpi, 12)));
@@ -200,6 +218,95 @@ pub unsafe fn show(targets: &[HWND], icon: HICON, anchor: RECT, dpi: u32) {
         }
     });
     InvalidateRect(h, null(), 0);
+    if let (Some(Ticket), Some(Identity)) = (Ticket, Media) {
+        preview_media::Show(h, Ticket, Identity);
+    }
+}
+
+fn StopMedia() {
+    if with(|State| {
+        State.MediaTicket = State.MediaTicket.wrapping_add(1);
+        State.MediaFlags = 0;
+        std::mem::take(&mut State.MediaWanted)
+    }).unwrap_or(false) {
+        preview_media::Hide();
+    }
+}
+
+unsafe fn ApplyMedia(Window: HWND, Ticket: u32, Flags: usize) {
+    let Some((Anchor, W, H, Dpi, Resize)) = with(|State| {
+        if !State.MediaWanted || State.MediaTicket != Ticket || State.MediaFlags == Flags {
+            return None;
+        }
+        let Before = State.MediaFlags & ALL_ACTIONS != 0;
+        let After = Flags & ALL_ACTIONS != 0;
+        State.MediaFlags = Flags;
+        let H = State.ContentHeight + if After { px(State.dpi, MEDIA_H) } else { 0 };
+        Some((State.Anchor, State.Width, H, State.dpi, Before != After))
+    }).flatten() else { return };
+    if Resize && IsWindowVisible(Window) != 0 {
+        let (X, Y) = crate::display::place_near(Anchor, W, H, px(Dpi, 8), crate::display::Along::Center);
+        crate::anim::Finish(Window);
+        SetWindowPos(Window, HWND_TOPMOST, X, Y, W, H, SWP_NOACTIVATE);
+    }
+    InvalidateRect(Window, null(), 0);
+}
+
+fn MediaButtons(State: &State) -> impl Iterator<Item = (Action, RECT)> + '_ {
+    let Size = px(State.dpi, 25);
+    let Gap = px(State.dpi, 5);
+    let Left = (State.Width - 3 * Size - 2 * Gap) / 2;
+    let Top = State.ContentHeight + (px(State.dpi, MEDIA_H) - Size) / 2;
+    [Action::Previous, Action::Toggle, Action::Next].into_iter().enumerate()
+        .filter(move |_| State.MediaFlags & ALL_ACTIONS != 0)
+        .map(move |(Index, Action)| {
+            let X = Left + Index as i32 * (Size + Gap);
+            (Action, RECT { left: X, right: X + Size, top: Top, bottom: Top + Size })
+        })
+}
+
+unsafe fn DrawMedia(Dc: HDC, State: &State) {
+    if State.MediaFlags & ALL_ACTIONS == 0 { return }
+    let Line = RECT { left: px(State.dpi, 8), right: State.Width - px(State.dpi, 8),
+        top: State.ContentHeight, bottom: State.ContentHeight + 1 };
+    fill(Dc, &Line, rgb(57, 57, 57));
+    let Unit = px(State.dpi, 1).max(1);
+    let Size = px(State.dpi, 6);
+    for (Action, Rect) in MediaButtons(State) {
+        let Enabled = State.MediaFlags & Action.Flag() != 0;
+        let Hover = Enabled && inside(&Rect, State.mouse.0, State.mouse.1);
+        round(Dc, &Rect, if Hover { rgb(76, 80, 87) } else { rgb(53, 56, 61) }, px(State.dpi, 8));
+        let Color = if Enabled { TEXT } else { rgb(125, 128, 132) };
+        let X = (Rect.left + Rect.right) / 2;
+        let Y = (Rect.top + Rect.bottom) / 2;
+        let Top = Y - Size;
+        let Bottom = Y + Size;
+        let Vertical = |X| fill(Dc, &RECT { left: X, right: X + Unit, top: Top, bottom: Bottom }, Color);
+        if matches!(Action, Action::Toggle) && State.MediaFlags & preview_media::PLAYING != 0 {
+            Vertical(X - 3 * Unit);
+            Vertical(X + 2 * Unit);
+            continue;
+        }
+        let FaceLeft = matches!(Action, Action::Previous);
+        let Shift = if matches!(Action, Action::Toggle) { Unit } else { 0 };
+        let Start = if FaceLeft { X + Size - Unit } else { X - Size + Unit + Shift };
+        let Tip = if FaceLeft { X - Size + Unit } else { X + Size - Unit + Shift };
+        let Triangle = [POINT { x: Start, y: Top }, POINT { x: Start, y: Bottom }, POINT { x: Tip, y: Y }];
+        let Brush = CreateSolidBrush(Color);
+        if !Brush.is_null() {
+            let PreviousBrush = SelectObject(Dc, Brush);
+            let PreviousPen = SelectObject(Dc, GetStockObject(NULL_PEN));
+            Polygon(Dc, Triangle.as_ptr(), Triangle.len() as i32);
+            SelectObject(Dc, PreviousPen);
+            SelectObject(Dc, PreviousBrush);
+            DeleteObject(Brush);
+        }
+        match Action {
+            Action::Previous => Vertical(X - Size - Unit),
+            Action::Next => Vertical(X + Size),
+            Action::Toggle => {}
+        }
+    }
 }
 
 unsafe fn window_title(h: HWND) -> String {
@@ -223,6 +330,8 @@ pub unsafe fn hide() {
         return;
     }
     KillTimer(h, TIMER_HIDE);
+    StopMedia();
+    crate::anim::Finish(h);
     release_thumbs();
     if IsWindowVisible(h) != 0 {
         ShowWindow(h, SW_HIDE);
@@ -270,6 +379,7 @@ unsafe fn paint(hwnd: HWND) {
                     DrawIconEx(dc, (r.left + r.right - big) / 2, (r.top + r.bottom - big) / 2, s.icon, big, big, 0, null_mut(), DI_NORMAL);
                 }
             }
+            DrawMedia(dc, s);
         });
     });
 }
@@ -279,8 +389,19 @@ fn item_at(x: i32, y: i32) -> Option<(HWND, bool)> {
     with(|s| s.items.iter().find(|i| inside(&i.cell, x, y)).map(|i| (i.target, inside(&i.close_rect, x, y)))).flatten()
 }
 
+fn HoverTarget(State: &State, (X, Y): (i32, i32)) -> (Option<usize>, bool, Option<Action>) {
+    let Item = State.items.iter().position(|Item| inside(&Item.cell, X, Y));
+    let Close = Item.is_some_and(|Index| inside(&State.items[Index].close_rect, X, Y));
+    let Media = MediaButtons(State).find(|(_, Rect)| inside(Rect, X, Y)).map(|(Action, _)| Action);
+    (Item, Close, Media)
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        preview_media::WM_MEDIA => {
+            ApplyMedia(hwnd, wp as u32, lp as usize);
+            0
+        }
         WM_PAINT => {
             paint(hwnd);
             0
@@ -296,16 +417,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEMOVE => {
             KillTimer(hwnd, TIMER_HIDE);
             let p = xy(lp);
-            let start = with(|s| {
+            let (start, Changed) = with(|s| {
+                let Changed = HoverTarget(s, s.mouse) != HoverTarget(s, p);
                 s.mouse = p;
-                !std::mem::replace(&mut s.tracking, true)
-            })
-            .unwrap_or(false);
+                (!std::mem::replace(&mut s.tracking, true), Changed)
+            }).unwrap_or_default();
             if start {
                 let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
                 TrackMouseEvent(&mut tme);
             }
-            InvalidateRect(hwnd, null(), 0);
+            if Changed { InvalidateRect(hwnd, null(), 0); }
             0
         }
         WM_MOUSELEAVE => {
@@ -319,6 +440,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_LBUTTONUP => {
             let (x, y) = xy(lp);
+            let Media = with(|State| MediaButtons(State)
+                .find(|(_, Rect)| inside(Rect, x, y))
+                .map(|(Action, _)| (State.MediaTicket, Action, State.MediaFlags & Action.Flag() != 0))).flatten();
+            if let Some((Ticket, Action, Enabled)) = Media {
+                if Enabled { preview_media::Invoke(Ticket, Action); }
+                return 0;
+            }
             let Some((target, on_close)) = item_at(x, y) else { return 0 };
             if on_close {
                 PostMessageW(target, WM_CLOSE, 0, 0);
@@ -380,6 +508,12 @@ pub unsafe fn create(inst: HINSTANCE) {
             icons: null_mut(),
             mouse: (-1, -1),
             tracking: false,
+            Anchor: zeroed(),
+            Width: 0,
+            ContentHeight: 0,
+            MediaTicket: 0,
+            MediaWanted: false,
+            MediaFlags: 0,
         })
     });
     HWND_PREVIEW.store(hwnd, Ordering::Relaxed);

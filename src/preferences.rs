@@ -27,6 +27,7 @@ pub enum Kind {
     File,
     Alignment,
     AutoHide,
+    Search,
 }
 
 pub struct Field {
@@ -102,6 +103,8 @@ DefinePreferences! {
     GamingMode: bool = false, 7, "Gaming mode", Toggle;
     AnimatedIcons: bool = true, 7, "Animated Start icons", Toggle;
     ExtraMonitors: bool = true, 8, "Allow taskbars on additional monitors", Toggle;
+    Search: i32 = 0, 2, "Taskbar search", Search;
+    PreviewMedia: bool = true, 4, "Media controls in previews", Toggle;
 }
 
 pub fn ColorRef(Value: &str) -> Option<COLORREF> {
@@ -121,6 +124,11 @@ pub fn Validate(Kind: Kind, Text: &str) -> Option<serde_json::Value> {
             .parse::<i32>()
             .ok()
             .filter(|Value| (Min..=Max).contains(Value))
+            .map(Value::from),
+        Search => Text
+            .parse::<i32>()
+            .ok()
+            .filter(|Value| (0..=4).contains(Value))
             .map(Value::from),
         Alignment | AutoHide => Text
             .parse::<i32>()
@@ -198,6 +206,14 @@ impl Config {
             1 => false,
             2 => crate::display::align_left(),
             _ => true,
+        }
+    }
+
+    pub fn SearchMode(&self, Legacy: bool) -> u32 {
+        if self.Search == 0 {
+            crate::display::search_mode().max(u32::from(Legacy))
+        } else {
+            (self.Search - 1) as u32
         }
     }
 

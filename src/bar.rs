@@ -34,7 +34,7 @@ use crate::util::*;
 const BAR_H: i32 = 48;
 /// Breite einer Leiste am linken oder rechten Rand.
 const BAR_W_V: i32 = 72;
-const BTN_W: i32 = 44;
+const BTN_W: i32 = 40;
 const BTN_H: i32 = 40;
 const BTN_GAP: i32 = 4;
 const ICON: i32 = 24;
@@ -526,12 +526,51 @@ fn icon_source(exe: &str) -> Option<String> {
     }
 }
 
+fn PersistPins(Pins: &[String], Hints: &HashMap<String, String>) -> std::io::Result<()> {
+    let Path = pins_path().ok_or_else(|| std::io::Error::other("AppData is unavailable"))?;
+    crate::util::write_atomic(&Path, format_pins(Pins, Hints).as_bytes())
+}
+
 fn save_pins(pins: &[String], hints: &HashMap<String, String>) {
-    if let Some(p) = pins_path() {
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
+    if let Err(Error) = PersistPins(pins, hints) {
+        crate::util::log(&format!("Could not save taskbar pins ({Error})"));
+    }
+}
+
+unsafe fn ImportWindowsPins(Automatic: bool) {
+    if Automatic && (crate::windows_pins::Imported() || !with(|State| State.pins.is_empty()).unwrap_or(false)) {
+        return;
+    }
+    let mut Imported = crate::windows_pins::Read();
+    if Imported.is_empty() {
+        return;
+    }
+    let Saved = with(|State| {
+        let mut Pins = State.pins.clone();
+        let mut Hints = State.pin_exe.clone();
+        let mut Order = State.order.clone();
+        for Pin in &Imported {
+            if Pins.iter().any(|Saved| Saved.eq_ignore_ascii_case(&Pin.Key)) {
+                continue;
+            }
+            insert_pinned_slot(&mut Order, &Pins, &Pin.Key, None);
+            Pins.push(Pin.Key.clone());
+            if let Some(Target) = Pin.Shortcut.Target.as_ref().filter(|_| Pin.Key.starts_with("aumid:")) {
+                Hints.insert(Pin.Key.clone(), normalize_exe(Target));
+            }
         }
-        let _ = crate::util::write_atomic(&p, format_pins(pins, hints).as_bytes());
+        crate::windows_pins::Save(&mut Imported)?;
+        PersistPins(&Pins, &Hints)?;
+        State.pins = Pins;
+        State.pin_exe = Hints;
+        State.order = Order;
+        crate::windows_pins::MarkImported()
+    });
+    if let Some(Err(Error)) = &Saved {
+        crate::util::log(&format!("Could not import Windows taskbar pins ({Error})"));
+    } else if Saved.is_some() && !Automatic {
+        with(|State| State.icon_px = 0);
+        refresh(hwnd(), None);
     }
 }
 
@@ -855,8 +894,8 @@ fn layout_horizontal(i: &LayoutInput) -> Layout {
     let chevron_needed = |shown: usize| i.primary && Geometry.Tray && (i.hidden_tray || shown < n_tray);
     let right_start = |kbd: bool, shown: usize| tray_r(kbd) - (shown as i32 + chevron_needed(shown) as i32) * tw;
 
-    let StartLeft = Pad + px(dpi, BTN_GAP);
-    let StartWidth = px(dpi, if Geometry.StartWidth == 0 { m.btn_w.min(BTN_W) } else { Geometry.StartWidth.max(16) });
+    let StartLeft = Pad + px(dpi, 8);
+    let StartWidth = px(dpi, if Geometry.StartWidth == 0 { (m.btn_w + 4).min(48) } else { Geometry.StartWidth.max(16) });
     let StartHeight = if Geometry.StartHeight == 0 { ButtonHeight } else { px(dpi, Geometry.StartHeight.max(16)).min(h - 2 * CrossPad) };
     let AuxWidth = |Usage: bool| {
         if Usage { px(dpi, usage_w(&m)) + gap } else { 0 }
@@ -869,7 +908,7 @@ fn layout_horizontal(i: &LayoutInput) -> Layout {
     let search_w = |mode: u32, bw: i32| match mode {
         0 => 0,
         1 => bw,
-        2 => px(dpi, 160),
+        2 => px(dpi, 220),
         _ => px(dpi, 104),
     };
     let extra = |mode: u32, tv: bool, bw: i32| {
@@ -921,15 +960,18 @@ fn layout_horizontal(i: &LayoutInput) -> Layout {
     let lo = start.right + gap;
     let fixed = extra(search, task_view, bw);
     let fit = 1 + (((hi - lo - fixed + gap) / (bw + gap)).max(0) as usize).min(i.n_tasks);
-    let total = (fit - 1) as i32 * (bw + gap) + fixed;
-    let mut x = if i.align_left { lo } else { ((w - total) / 2).clamp(lo, (hi - total).max(lo)) };
+    let AppWidth = (fit - 1) as i32 * (bw + gap);
+    let FirstApp = lo + fixed;
+    let SearchWidth = search_w(search, bw);
+    let search_r = if search > 0 { RECT { left: lo, top, right: lo + SearchWidth, bottom } } else { empty };
+    let TaskViewLeft = if search > 0 { search_r.right + gap } else { lo };
+    let taskview = if task_view { RECT { left: TaskViewLeft, top, right: TaskViewLeft + bw, bottom } } else { empty };
+    let mut x = if i.align_left { FirstApp } else { ((w - AppWidth) / 2).clamp(FirstApp, (hi - AppWidth).max(FirstApp)) };
     let mut next = |width: i32| {
         let r = RECT { left: x, top, right: x + width, bottom };
         x += width + gap;
         r
     };
-    let search_r = if search > 0 { next(search_w(search, bw)) } else { empty };
-    let taskview = if task_view { next(bw) } else { empty };
     // Passen nicht alle, wird der letzte Platz zum "…"-Knopf für den Rest.
     let overflow = fit - 1 < i.n_tasks && fit >= 2;
     let n_shown = if overflow { fit - 2 } else { (fit - 1).min(i.n_tasks) };
@@ -1097,7 +1139,7 @@ unsafe fn current_layout(hwnd: HWND) -> Option<(Layout, Vec<(usize, HICON)>)> {
         desktop_corner: crate::display::desktop_corner(),
         // Suche und Aufgabenansicht nur auf der Hauptleiste (wie bei Windows
         // zeigen Zweitleisten nur Start und Apps).
-        search: if primary && settings.taskbar_search { crate::display::search_mode() } else { 0 },
+        search: if primary { Config.SearchMode(settings.taskbar_search) } else { 0 },
         task_view: primary && crate::display::task_view_button(),
         clock_w: crate::clockfmt::width(&clock_spec(&settings, vertical), &clock_font(&settings, size), dpi) + 2 * CLOCK_PAD,
     });
@@ -1282,7 +1324,13 @@ fn window_key(h: HWND, i: &WinInfo) -> String {
 /// Icon einer Gruppe in exakt `size` Pixeln. Rückgabe: (Icon, gehört uns).
 /// Reihenfolge: App-Katalog (AUMID, auch Store-Apps) → exe-Ressource → Fenster-Icon.
 /// UWP-Fenster gehören dem Frame-Host, dessen exe-Icon wäre falsch.
-unsafe fn group_icon(key: &str, exe: Option<&str>, sample: Option<HWND>, size: i32) -> (HICON, bool) {
+unsafe fn group_icon(slot: &str, key: &str, exe: Option<&str>, sample: Option<HWND>, size: i32) -> (HICON, bool) {
+    if let Some(File) = crate::windows_pins::Find(slot).and_then(|Shortcut| crate::windows_pins::File(&Shortcut)) {
+        let Icon = crate::apps::shell_hicon(&File.to_string_lossy(), size);
+        if !Icon.is_null() {
+            return (Icon, true);
+        }
+    }
     if let Some(id) = key.strip_prefix("aumid:") {
         let icon = crate::apps::shell_hicon(&format!("shell:AppsFolder\\{id}"), size);
         if !icon.is_null() {
@@ -1474,7 +1522,7 @@ unsafe fn refresh_inner(hwnd: HWND, refetch: Option<HWND>) {
                 let g = old.swap_remove(i);
                 (g.icon, g.owned)
             }
-            None => group_icon(&key, exe.as_deref(), windows.first().copied(), size),
+            None => group_icon(&slot, &key, exe.as_deref(), windows.first().copied(), size),
         };
         groups.push(Group { slot, key, exe, windows, icon, owned, explicit });
     }
@@ -1554,6 +1602,13 @@ fn quote_args(files: &[String]) -> String {
 
 /// App starten – `admin` als Administrator ("runas"), `files` zum Öffnen.
 unsafe fn launch_with(g: &Group, admin: bool, files: &[String]) {
+    if !admin && files.is_empty() {
+        if let Some(File) = crate::windows_pins::Find(&g.slot).and_then(|Shortcut| crate::windows_pins::File(&Shortcut)) {
+            if shell_exec("open", &File.to_string_lossy(), "") {
+                return;
+            }
+        }
+    }
     let verb = if admin { "runas" } else { "open" };
     let exe = g.exe.as_deref();
     match launch_via(&g.key, exe, |id| in_apps_folder(id)) {
@@ -1760,6 +1815,9 @@ pub(crate) unsafe fn window_title(h: HWND) -> String {
 
 /// Anzeigename einer Gruppe: App-Name aus der exe, bei Store-Apps der Fenstertitel.
 unsafe fn group_name(g: &Group) -> String {
+    if let Some(Shortcut) = crate::windows_pins::Find(&g.slot).filter(|Shortcut| !Shortcut.Name.is_empty()) {
+        return Shortcut.Name;
+    }
     if let Some(exe) = g.exe.as_deref().filter(|e| !e.ends_with("applicationframehost.exe")) {
         return app_name(exe);
     }
@@ -1880,6 +1938,7 @@ unsafe fn bar_menu(hwnd: HWND) {
         &[
             Item::Cmd(1, t!("Task-Manager", "Task Manager")),
             Item::Cmd(31, t!("Lightbar-Einstellungen", "Lightbar settings")),
+            Item::Cmd(32, t!("Windows-Anheftungen importieren", "Import Windows taskbar pins")),
             Item::Cmd(2, t!("Windows-Taskleisteneinstellungen", "Windows taskbar settings")),
             Item::Sep,
             Item::Sub(
@@ -1903,7 +1962,7 @@ unsafe fn bar_menu(hwnd: HWND) {
             Item::Sub(t!("Startmenü", "Start menu"), vec![Item::Check(22, t!("Profilbild anzeigen", "Show profile picture"), s.start_avatar)]),
             Item::Sub(t!("Größe", "Size"), size_items(&s)),
             Item::Sub(t!("Uhr", "Clock"), clock_items(&s)),
-            Item::Check(23, t!("Suche anzeigen", "Show search"), s.taskbar_search && crate::display::search_mode() > 0),
+            Item::Check(23, t!("Suche anzeigen", "Show search"), crate::preferences::Get().SearchMode(s.taskbar_search) > 0),
             Item::Check(24, t!("Aufgabenansicht anzeigen", "Show Task view"), crate::display::task_view_button()),
             Item::Check(29, t!("Automatisch ausblenden", "Auto-hide"), autohide_on()),
             Item::Check(28, t!("Eingabesprache anzeigen", "Show input language"), s.input_lang),
@@ -1928,6 +1987,7 @@ unsafe fn bar_menu(hwnd: HWND) {
         // Auch die Auswahl der sichtbaren Tray-Icons: wir lesen dieselbe Einstellung.
         2 => shell_open("ms-settings:taskbar", "", SW_SHOWNORMAL),
         31 => OpenSettings(),
+        32 => ImportWindowsPins(false),
         10 => crate::glow::set_style(GlowStyle::Aurora),
         11 => crate::glow::set_style(GlowStyle::Accent),
         12 => crate::glow::set_style(GlowStyle::Neon),
@@ -1940,12 +2000,12 @@ unsafe fn bar_menu(hwnd: HWND) {
         // Schreiben dieselben Windows-Einstellungen (Personalisierung → Taskleiste).
         // Lightbar-eigener Schalter; beim Einschalten auch Windows' Suchfeld an.
         23 => {
-            let on = !(crate::settings::get().taskbar_search && crate::display::search_mode() > 0);
-            crate::settings::update(|s| s.taskbar_search = on);
-            if on && crate::display::search_mode() == 0 {
-                crate::display::set_search(true);
+            let mut Config = (*crate::preferences::Get()).clone();
+            let Visible = Config.SearchMode(s.taskbar_search) > 0;
+            Config.Search = if Visible { 1 } else if crate::display::search_mode() > 0 { 0 } else { 3 };
+            if let Some(Path) = crate::preferences::Path() {
+                if Config.Save(&Path).is_ok() { ApplyPreferences(); }
             }
-            apply_taskbar_settings();
         }
         24 => crate::display::set_task_view(!crate::display::task_view_button()),
         // Wie in Windows (Personalisierung → Taskleiste); mit übernommener
@@ -2114,7 +2174,19 @@ unsafe fn show_tip(hwnd: HWND) {
         return;
     }
     if let Some((targets, icon)) = window_at(hover).filter(|_| Config.Thumbnails && !Config.GamingMode) {
-        crate::preview::show(&targets, icon, anchor, dpi);
+        let Media = if Config.PreviewMedia {
+            if let Hit::Task(Index) = hover {
+                with(|State| State.groups.get(Index).map(|Group| crate::preview_media::Identity {
+                    Id: Group.key.strip_prefix("aumid:").map(str::to_owned),
+                    Exe: Group.exe.clone(),
+                })).flatten()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        crate::preview::show(&targets, icon, anchor, dpi, Media);
     } else {
         crate::tooltip::show(&tip_text(hover), anchor, dpi);
     }
@@ -6206,6 +6278,7 @@ pub unsafe fn create(inst: HINSTANCE) -> HWND {
     SetTimer(hwnd, TIMER_SLOW, 30_000, None);
     status::watch(hwnd);
     install_win_events();
+    ImportWindowsPins(true);
     migrate_pins_on_start();
     refresh(hwnd, None);
     // Dateien auf App-Buttons ziehen (OLE).
@@ -6541,6 +6614,21 @@ mod tests {
 
     /// Abstände an der Uhr: zum Status derselbe wie zwischen den anderen
     /// Elementen, zur Desktop-Ecke knapp; ohne Ecke rückt die Uhr an den Rand.
+    #[test]
+    fn StartAndSearchStayLeftWhenAppsAreCentered() {
+        let Input = LayoutInput { align_left: true, search: 2, task_view: true, ..kbd_input(96, BarSize::Normal) };
+        let Left = layout(&Input);
+        let Center = layout(&LayoutInput { align_left: false, ..Input });
+        assert!(same_rect(&Left.start, &Center.start));
+        assert!(same_rect(&Left.search, &Center.search));
+        assert!(same_rect(&Left.taskview, &Center.taskview));
+        assert!(same_rect(&Left.clock, &Center.clock));
+        assert!(Left.start.right <= Left.search.left);
+        assert!(Left.search.right <= Left.taskview.left);
+        assert!(Left.taskview.right <= Left.tasks[0].left);
+        assert!(Center.tasks[0].left > Left.tasks[0].left);
+    }
+
     #[test]
     fn clock_spacing_is_tight() {
         for size in BarSize::ALL {

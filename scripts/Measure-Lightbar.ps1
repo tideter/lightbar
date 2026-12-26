@@ -2,7 +2,8 @@ param(
     [Parameter(Mandatory)][string]$Executable,
     [Parameter(Mandatory)][string]$Label,
     [int]$Seconds = 45,
-    [switch]$Steady
+    [switch]$Steady,
+    [string]$PinData
 )
 $ErrorActionPreference = 'Stop'
 Add-Type @"
@@ -32,6 +33,13 @@ $TaskDir = Join-Path $Profile 'Lightbar'
 $ResultDir = Join-Path (Get-Location) 'dist'
 New-Item $TaskDir,$ResultDir -ItemType Directory -Force | Out-Null
 if ($Steady) { Set-Content (Join-Path $TaskDir 'settings.txt') 'glow=off' -Encoding ascii }
+if ($PinData) {
+    Copy-Item -LiteralPath (Join-Path $PinData 'taskbar.txt') -Destination $TaskDir
+    $SavedShortcuts = Join-Path $PinData 'windows-pins'
+    if (Test-Path -LiteralPath $SavedShortcuts) {
+        Copy-Item -LiteralPath $SavedShortcuts -Destination $TaskDir -Recurse
+    }
+}
 try {
     Stop-Bar
     $env:APPDATA = $Profile

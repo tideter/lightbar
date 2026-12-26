@@ -26,6 +26,7 @@ mod keyhook;
 mod menus;
 mod preferences;
 mod preview;
+mod preview_media;
 mod start_icon;
 mod switcher;
 mod quick;
@@ -40,6 +41,7 @@ mod uia;
 mod usage;
 mod util;
 mod watchdog;
+mod windows_pins;
 
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};

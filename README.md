@@ -11,6 +11,10 @@ Lightbar is a native Rust, Win32 and GDI taskbar and Start menu replacement for 
 
 Start stays at the leading edge, applications default to left alignment, and the tray and clock are at the trailing edge. The Task Manager button, CPU meter, custom Alt+Tab and hover magnification are opt-in. Auto-hide follows the Windows preference initially. The Settings app can select its own mode, reveal and hide delays, slide duration, floating inset, and fullscreen reveal policy.
 
+Lightbar imports Explorer's pinned apps in their saved order when its own pin list starts empty. To append missing Windows pins to a Lightbar list, choose **Import Windows taskbar pins** from the context menu. Search follows the Windows taskbar setting by default and has a separate override in Lightbar settings.
+
+A running app with a matching Windows media session gets Previous, Play or Pause, and Next controls below its live thumbnail. The **Auto-hide and Hover** page contains the media control toggle.
+
 Settings import and export use JSON. The configuration stores local icon paths, so keep the files accessible after importing on another machine. The Start icon supports PNG, GIF, ICO, SVG, WebP and JPEG, with separate normal, hover and pressed files. GIFs have a bounded frame cache. SVGs render from local vector content. The new options use taskbar.json under %APPDATA%\Lightbar. Existing Lightbar settings, pins and monitor preferences continue to use their existing files.
 
 The [validation report](docs/validation.md) records measured idle usage and live test coverage.

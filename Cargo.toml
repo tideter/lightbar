@@ -1,6 +1,6 @@
 [package]
 name = "lightbar"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "Lightweight Windows 11 taskbar and Start menu replacement in Rust (Win32 + GDI)"
 license = "MIT"
@@ -64,6 +64,8 @@ features = [
     "Devices_Radios",
     "Foundation",
     "Foundation_Collections",
+    "Media_Control",
+    "Win32_System_WinRT",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
     "Win32_Storage_EnhancedStorage",

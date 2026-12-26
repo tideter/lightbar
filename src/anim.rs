@@ -55,6 +55,22 @@ pub unsafe fn pop_in(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, offset: (i32, i
     }
 }
 
+pub unsafe fn Finish(Window: HWND) {
+    let Removed = POPS.with(|Popups| {
+        let mut Popups = Popups.borrow_mut();
+        let Before = Popups.len();
+        Popups.retain(|Popup| Popup.hwnd != Window);
+        Before != Popups.len()
+    });
+    if Removed {
+        make_opaque(Window);
+        if POPS.with(|Popups| Popups.borrow().is_empty()) {
+            let Id = TIMER.with(|Timer| Timer.replace(0));
+            if Id != 0 { KillTimer(null_mut(), Id); }
+        }
+    }
+}
+
 unsafe extern "system" fn tick(_: HWND, _: u32, _: usize, _: u32) {
     // Erst berechnen, dann außerhalb des Borrows anwenden: SetWindowPos
     // schickt Nachrichten an die Popups.

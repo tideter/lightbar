@@ -1,4 +1,4 @@
-param([string]$Release = (Join-Path $PSScriptRoot '..\target\release'), [string]$Report)
+param([string]$Release = (Join-Path $PSScriptRoot '..\target\release'), [string]$Report, [int]$ExpectedWindowsPins = 0)
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing
@@ -218,6 +218,15 @@ try {
     $OriginalSize = [Math]::Round(58 * $Dpi / 96)
     Wait-Until 'configured taskbar height' { $R = Bounds $Bar; $R.Bottom - $R.Top -eq $OriginalSize }
     Pass 'Taskbar takeover and configurable height'
+    if ($ExpectedWindowsPins -gt 0) {
+        $PinPath = Join-Path $TaskDir 'taskbar.txt'
+        Wait-Until 'Windows pins imported' {
+            (Test-Path -LiteralPath $PinPath) -and @(Get-Content -LiteralPath $PinPath).Count -eq $ExpectedWindowsPins
+        }
+        Pass "Imported $ExpectedWindowsPins Windows taskbar pins"
+    }
+    Wait-Until 'taskbar at monitor bottom' { (Bounds $Bar).Bottom -eq $Primary.Bottom }
+    Pass 'Taskbar settles flush with the bottom screen edge'
     $Secondary = $Zero
     if ($AllScreens.Count -gt 1) {
         Wait-Until 'secondary monitor bar' { [LightbarTest]::IsWindowVisible([LightbarTest]::FindByClass('LightbarSecondary')) }

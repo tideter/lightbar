@@ -101,6 +101,14 @@ fn Label(Field: &Field, Value: &Value) -> String {
         Kind::Alignment => {
             ["Left", "Centered apps", "Follow Windows"][Value.as_u64().unwrap_or(0) as usize].into()
         }
+        Kind::Search => [
+            "Follow Windows",
+            "Hidden",
+            "Icon",
+            "Search box",
+            "Icon and label",
+        ][Value.as_u64().unwrap_or(0) as usize]
+            .into(),
         Kind::AutoHide => ["Follow Windows", "Always visible", "Auto-hide"]
             [Value.as_u64().unwrap_or(0) as usize]
             .into(),
@@ -149,7 +157,7 @@ unsafe fn Rebuild(View: &mut View) {
     {
         let Caption = Label(Field, &ValueOf(&View.Config, Field));
         let Input = match Field.Kind {
-            Kind::Toggle | Kind::Alignment | Kind::AutoHide => {
+            Kind::Toggle | Kind::Alignment | Kind::AutoHide | Kind::Search => {
                 Button(View, &Caption, FIELD + Index)
             }
             _ => {
@@ -467,6 +475,7 @@ unsafe fn HandleCommand(Window: HWND, Id: usize, Code: usize) {
             let Current = ValueOf(&View.Config, Field);
             let Next = match Field.Kind {
                 Kind::Toggle => Value::Bool(!Current.as_bool().unwrap_or(false)),
+                Kind::Search => Value::from((Current.as_i64().unwrap_or(0) + 1) % 5),
                 Kind::Alignment | Kind::AutoHide => {
                     Value::from((Current.as_i64().unwrap_or(0) + 1) % 3)
                 }
