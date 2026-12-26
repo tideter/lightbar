@@ -6,10 +6,12 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::{Dwm::*, Gdi::*};
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_SWITCHER: u32 = WM_APP + 58;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 const FORWARD: usize = 1;
 const BACK: usize = 2;
 const UP: usize = 3;
@@ -18,6 +20,7 @@ const SELECT: usize = 5;
 const ESCAPE: usize = 6;
 const BLUE: COLORREF = rgb(113, 179, 255);
 const TEXT: COLORREF = rgb(235, 239, 247);
+const CARD_RADIUS: i32 = 12;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -30,6 +33,7 @@ struct Card {
     Thumbnail: isize,
     Rect: RECT,
     Preview: RECT,
+    Close: RECT,
 }
 
 impl Drop for Card {
@@ -62,6 +66,8 @@ struct Session {
     CellHeight: i32,
     Header: i32,
     Pointer: POINT,
+    HoverClose: Option<HWND>,
+    TrackingMouse: bool,
 }
 
 impl Drop for Session {
@@ -72,6 +78,7 @@ impl Drop for Session {
 
 struct State {
     Window: HWND,
+    Backdrop: HWND,
     Session: Option<Session>,
 }
 
@@ -155,6 +162,13 @@ unsafe extern "system" fn Collect(Window: HWND, Arg: LPARAM) -> BOOL {
     1
 }
 
+fn CursorOrigin(Pointer: POINT, Work: RECT, Width: i32, Height: i32) -> POINT {
+    POINT {
+        x: (Pointer.x - Width / 2).clamp(Work.left, (Work.right - Width).max(Work.left)),
+        y: (Pointer.y - Height / 2).clamp(Work.top, (Work.bottom - Height).max(Work.top)),
+    }
+}
+
 unsafe fn Open(Command: usize) {
     let Config = preferences::Get();
     let Foreground = GetForegroundWindow();
@@ -173,7 +187,13 @@ unsafe fn Open(Command: usize) {
         _ => 0,
     };
 
-    let Monitor = MonitorFromWindow(Foreground, MONITOR_DEFAULTTOPRIMARY);
+    let mut Pointer = POINT { x: 0, y: 0 };
+    let HasPointer = GetCursorPos(&mut Pointer) != 0;
+    let Monitor = if HasPointer {
+        MonitorFromPoint(Pointer, MONITOR_DEFAULTTONEAREST)
+    } else {
+        MonitorFromWindow(Foreground, MONITOR_DEFAULTTOPRIMARY)
+    };
     let mut Info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..zeroed()
@@ -182,7 +202,16 @@ unsafe fn Open(Command: usize) {
         return;
     }
     let Work = Info.rcWork;
-    let Dpi = crate::bar::monitor_dpi(Foreground);
+    if !HasPointer {
+        Pointer = POINT {
+            x: (Work.left + Work.right) / 2,
+            y: (Work.top + Work.bottom) / 2,
+        };
+    }
+    let (mut Dpi, mut DpiY) = (96, 96);
+    if GetDpiForMonitor(Monitor, MDT_EFFECTIVE_DPI, &mut Dpi, &mut DpiY) != 0 || Dpi == 0 {
+        Dpi = 96;
+    }
     let Gap = px(Dpi, Config.SwitcherSpacing);
     let Header = px(Dpi, 44);
     let Label = px(Dpi, 40);
@@ -197,12 +226,9 @@ unsafe fn Open(Command: usize) {
     let Capacity = Columns * Rows;
     let Width = Columns as i32 * (CellWidth + Gap) + Gap;
     let Height = Rows as i32 * (CellHeight + Gap) + Gap + Header;
-    let X = Work.left + (Work.right - Work.left - Width) / 2;
-    let Y = Work.top + (Work.bottom - Work.top - Height) / 2;
-    let mut Pointer = POINT { x: 0, y: 0 };
-    GetCursorPos(&mut Pointer);
+    let Origin = CursorOrigin(Pointer, Work, Width, Height);
 
-    let Some(Window) = With(|State| {
+    let Some((Window, Backdrop)) = With(|State| {
         State.Session = Some(Session {
             Config: Config.clone(),
             Dpi,
@@ -220,41 +246,49 @@ unsafe fn Open(Command: usize) {
             CellHeight,
             Header,
             Pointer,
+            HoverClose: None,
+            TrackingMouse: false,
         });
-        State.Window
+        (State.Window, State.Backdrop)
     }) else {
         return;
     };
 
-    let Style = GetWindowLongW(Window, GWL_EXSTYLE);
-    let Layered = if Config.SwitcherOpacity < 100 {
-        WS_EX_LAYERED as i32
-    } else {
-        0
-    };
-    SetWindowLongW(
-        Window,
-        GWL_EXSTYLE,
-        (Style & !(WS_EX_LAYERED as i32)) | Layered,
+    SetLayeredWindowAttributes(
+        Backdrop,
+        0,
+        (Config.SwitcherOpacity * 255 / 100) as u8,
+        LWA_ALPHA,
     );
-    if Layered != 0 {
-        SetLayeredWindowAttributes(
-            Window,
-            0,
-            (Config.SwitcherOpacity * 255 / 100) as u8,
-            LWA_ALPHA,
-        );
-    }
     SetWindowPos(
         Window,
         HWND_TOPMOST,
-        X,
-        Y,
+        Origin.x,
+        Origin.y,
+        Width,
+        Height,
+        SWP_NOACTIVATE,
+    );
+    UpdatePage();
+    SetWindowPos(
+        Backdrop,
+        HWND_TOPMOST,
+        Origin.x,
+        Origin.y,
         Width,
         Height,
         SWP_NOACTIVATE | SWP_SHOWWINDOW,
     );
-    UpdatePage();
+    InvalidateRect(Backdrop, null(), 0);
+    SetWindowPos(
+        Window,
+        HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+    );
     SetForegroundWindow(Window);
 }
 
@@ -281,6 +315,7 @@ unsafe fn UpdatePage() {
         if Page != Session.Page {
             Session.Page = Page;
             Session.Cards.clear();
+            Session.HoverClose = None;
             let First = Page * Session.Capacity;
             for (Index, &Source) in Session
                 .Windows
@@ -306,6 +341,15 @@ unsafe fn UpdatePage() {
                     top: Y + Margin,
                     right: Rect.right - Margin,
                     bottom: Rect.bottom - px(Session.Dpi, 38),
+                };
+                let CloseSize = px(Session.Dpi, 28);
+                let CloseRight = Rect.right - Margin;
+                let CloseTop = (Preview.bottom + Rect.bottom - CloseSize) / 2;
+                let Close = RECT {
+                    left: CloseRight - CloseSize,
+                    top: CloseTop,
+                    right: CloseRight,
+                    bottom: CloseTop + CloseSize,
                 };
                 let mut Thumbnail = 0;
                 if DwmRegisterThumbnail(State.Window, Source, &mut Thumbnail) == 0 {
@@ -358,18 +402,87 @@ unsafe fn UpdatePage() {
                     Thumbnail,
                     Rect,
                     Preview,
+                    Close,
                 });
             }
+            ClipForeground(State.Window, Session);
         }
         InvalidateRect(State.Window, null(), 0);
     });
 }
 
+fn HeaderBounds(Session: &Session) -> RECT {
+    RECT {
+        left: Session.Gap,
+        top: px(Session.Dpi, 8),
+        right: Session.Width - Session.Gap,
+        bottom: Session.Header,
+    }
+}
+
+unsafe fn ClipForeground(Window: HWND, Session: &Session) {
+    let Header = HeaderBounds(Session);
+    let Corner = px(Session.Dpi, CARD_RADIUS);
+    let Region = CreateRoundRectRgn(
+        Header.left,
+        Header.top,
+        Header.right,
+        Header.bottom,
+        Corner,
+        Corner,
+    );
+    if Region.is_null() {
+        return;
+    }
+    for Card in &Session.Cards {
+        let Rect = Card.Rect;
+        let CardRegion =
+            CreateRoundRectRgn(Rect.left, Rect.top, Rect.right, Rect.bottom, Corner, Corner);
+        if !CardRegion.is_null() {
+            CombineRgn(Region, Region, CardRegion, RGN_OR);
+            DeleteObject(CardRegion);
+        }
+    }
+    if SetWindowRgn(Window, Region, 1) == 0 {
+        DeleteObject(Region);
+    }
+}
+
+pub unsafe fn WindowGone(Source: HWND) {
+    let Remaining = With(|State| {
+        let Session = State.Session.as_mut()?;
+        let Index = Session
+            .Windows
+            .iter()
+            .position(|&Window| Window == Source)?;
+        if crate::bar::is_task_window(Source) {
+            return None;
+        }
+        Session.Windows.remove(Index);
+        let Count = Session.Windows.len();
+        Session.Selection = (Session.Selection - usize::from(Index < Session.Selection))
+            .min(Count.saturating_sub(1));
+        Session.Page = usize::MAX;
+        Some(Count)
+    })
+    .flatten();
+    match Remaining {
+        Some(0) => Close(false),
+        Some(_) => UpdatePage(),
+        None => {}
+    }
+}
+
 pub unsafe fn Close(Activate: bool) {
-    let Session = With(|State| (State.Window, State.Session.take()));
-    if let Some((Window, Some(Session))) = Session {
+    ACTIVE.store(false, Ordering::Relaxed);
+    let Session = With(|State| (State.Window, State.Backdrop, State.Session.take()));
+    if let Some((Window, Backdrop, Some(Session))) = Session {
         let Target = if Activate {
-            Session.Windows[Session.Selection]
+            Session
+                .Windows
+                .get(Session.Selection)
+                .copied()
+                .unwrap_or(null_mut())
         } else {
             Session.PreviousForeground
         };
@@ -379,6 +492,7 @@ pub unsafe fn Close(Activate: bool) {
         }
         drop(Session);
         ShowWindow(Window, SW_HIDE);
+        ShowWindow(Backdrop, SW_HIDE);
     }
 }
 
@@ -410,29 +524,15 @@ pub unsafe fn Command(Command: usize) {
 }
 
 unsafe fn Paint(Window: HWND) {
-    paint_buffered(Window, |Dc, W, H| {
+    paint_buffered(Window, |Dc, _, _| {
         With(|State| {
             let Some(Session) = &State.Session else {
                 return;
             };
-            let Background = preferences::ColorRef(&Session.Config.SwitcherBackground)
-                .unwrap_or(rgb(23, 27, 36));
-            fill(
-                Dc,
-                &RECT {
-                    left: 0,
-                    top: 0,
-                    right: W,
-                    bottom: H,
-                },
-                Background,
-            );
-            let Header = RECT {
-                left: Session.Gap,
-                top: 0,
-                right: Session.Width - Session.Gap,
-                bottom: Session.Header,
-            };
+            let mut Header = HeaderBounds(Session);
+            let Surface = rgb(32, 38, 49);
+            fill(Dc, &Header, Surface);
+            InflateRect(&mut Header, -px(Session.Dpi, 10), 0);
             let Flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
             text(Dc, "Switch windows", &Header, Session.Font, TEXT, Flags);
             text(
@@ -445,12 +545,11 @@ unsafe fn Paint(Window: HWND) {
             );
             for (Index, Card) in Session.Cards.iter().enumerate() {
                 let Selected = Session.Selection == Session.Page * Session.Capacity + Index;
-                let Radius = px(Session.Dpi, 12);
-                round(
+                let Radius = px(Session.Dpi, CARD_RADIUS);
+                fill(
                     Dc,
                     &Card.Rect,
                     if Selected { BLUE } else { rgb(69, 78, 93) },
-                    Radius,
                 );
                 let Inset = px(Session.Dpi, 2);
                 let mut Inside = Card.Rect;
@@ -458,11 +557,7 @@ unsafe fn Paint(Window: HWND) {
                 round(
                     Dc,
                     &Inside,
-                    if Selected {
-                        rgb(39, 55, 76)
-                    } else {
-                        rgb(32, 38, 49)
-                    },
+                    if Selected { rgb(39, 55, 76) } else { Surface },
                     Radius - Inset,
                 );
                 let Size = px(Session.Dpi, 19);
@@ -498,10 +593,26 @@ unsafe fn Paint(Window: HWND) {
                 let Title = RECT {
                     left: IconX + Size + px(Session.Dpi, 9),
                     top: Card.Preview.bottom,
-                    right: Inside.right - px(Session.Dpi, 8),
+                    right: Card.Close.left - px(Session.Dpi, 6),
                     bottom: Card.Rect.bottom,
                 };
                 text(Dc, &Card.Title, &Title, Session.Font, TEXT, Flags);
+                if Session.HoverClose == Some(Card.Window) {
+                    round(Dc, &Card.Close, rgb(142, 49, 61), px(Session.Dpi, 6));
+                }
+                let CenterX = (Card.Close.left + Card.Close.right) / 2;
+                let CenterY = (Card.Close.top + Card.Close.bottom) / 2;
+                let Arm = px(Session.Dpi, 4);
+                let Pen = CreatePen(PS_SOLID, px(Session.Dpi, 1).max(1), TEXT);
+                if !Pen.is_null() {
+                    let Previous = SelectObject(Dc, Pen);
+                    MoveToEx(Dc, CenterX - Arm, CenterY - Arm, null_mut());
+                    LineTo(Dc, CenterX + Arm + 1, CenterY + Arm + 1);
+                    MoveToEx(Dc, CenterX + Arm, CenterY - Arm, null_mut());
+                    LineTo(Dc, CenterX - Arm - 1, CenterY + Arm + 1);
+                    SelectObject(Dc, Previous);
+                    DeleteObject(Pen);
+                }
             }
         });
     });
@@ -524,18 +635,36 @@ unsafe extern "system" fn WindowProc(
             let (X, Y) = crate::util::xy(Long);
             let Mutated = With(|State| {
                 let Session = State.Session.as_mut()?;
-                let mut Pointer = POINT { x: X, y: Y };
+                let Point = POINT { x: X, y: Y };
+                if !Session.TrackingMouse {
+                    let mut Tracking = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: Window,
+                        dwHoverTime: 0,
+                    };
+                    Session.TrackingMouse = TrackMouseEvent(&mut Tracking) != 0;
+                }
+                let mut Pointer = Point;
                 ClientToScreen(Window, &mut Pointer);
                 if Pointer.x == Session.Pointer.x && Pointer.y == Session.Pointer.y {
                     return None;
                 }
                 Session.Pointer = Pointer;
-                let Index = Session
+                let Card = Session
                     .Cards
                     .iter()
-                    .position(|Card| PtInRect(&Card.Rect, POINT { x: X, y: Y }) != 0)?;
-                let Current = Session.Page * Session.Capacity + Index;
-                (std::mem::replace(&mut Session.Selection, Current) != Current).then_some(())
+                    .enumerate()
+                    .find(|(_, Card)| PtInRect(&Card.Rect, Point) != 0);
+                let Hover = Card.and_then(|(_, Card)| {
+                    (PtInRect(&Card.Close, Point) != 0).then_some(Card.Window)
+                });
+                let HoverChanged = std::mem::replace(&mut Session.HoverClose, Hover) != Hover;
+                let SelectionChanged = Card.is_some_and(|(Index, _)| {
+                    let Current = Session.Page * Session.Capacity + Index;
+                    std::mem::replace(&mut Session.Selection, Current) != Current
+                });
+                (HoverChanged || SelectionChanged).then_some(())
             })
             .flatten();
             if Mutated.is_some() {
@@ -543,31 +672,85 @@ unsafe extern "system" fn WindowProc(
             }
             0
         }
+        WM_MOUSELEAVE => {
+            let Changed = With(|State| {
+                State.Session.as_mut().is_some_and(|Session| {
+                    Session.TrackingMouse = false;
+                    Session.HoverClose.take().is_some()
+                })
+            })
+            .unwrap_or(false);
+            if Changed {
+                InvalidateRect(Window, null(), 0);
+            }
+            0
+        }
         WM_LBUTTONUP => {
             let (X, Y) = crate::util::xy(Long);
+            let Point = POINT { x: X, y: Y };
             let Target = With(|State| {
-                State
-                    .Session
-                    .as_ref()?
+                let Session = State.Session.as_ref()?;
+                Session
                     .Cards
                     .iter()
-                    .find(|Card| PtInRect(&Card.Rect, POINT { x: X, y: Y }) != 0)
-                    .map(|Card| Card.Window)
+                    .enumerate()
+                    .find(|(_, Card)| PtInRect(&Card.Rect, Point) != 0)
+                    .map(|(Index, Card)| {
+                        (
+                            Card.Window,
+                            Session.Page * Session.Capacity + Index,
+                            PtInRect(&Card.Close, Point) != 0,
+                        )
+                    })
             })
             .flatten();
-            if let Some(Target) = Target {
-                ACTIVE.store(false, Ordering::Relaxed);
-                With(|State| {
-                    if let Some(Session) = State.Session.as_mut() {
-                        if let Some(Index) =
-                            Session.Windows.iter().position(|&Window| Window == Target)
-                        {
+            if let Some((Target, Index, IsClose)) = Target {
+                if IsClose {
+                    PostMessageW(Target, WM_CLOSE, 0, 0);
+                } else {
+                    With(|State| {
+                        if let Some(Session) = State.Session.as_mut() {
                             Session.Selection = Index;
                         }
-                    }
-                });
-                Close(true);
+                    });
+                    Close(true);
+                }
             }
+            0
+        }
+        _ => DefWindowProcW(Window, Message, Word, Long),
+    }
+}
+
+unsafe extern "system" fn BackdropProc(
+    Window: HWND,
+    Message: u32,
+    Word: WPARAM,
+    Long: LPARAM,
+) -> LRESULT {
+    match Message {
+        WM_NCHITTEST => HTTRANSPARENT as LRESULT,
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            paint_buffered(Window, |Dc, Width, Height| {
+                With(|State| {
+                    let Some(Session) = &State.Session else {
+                        return;
+                    };
+                    let Color = preferences::ColorRef(&Session.Config.SwitcherBackground)
+                        .unwrap_or(rgb(23, 27, 36));
+                    fill(
+                        Dc,
+                        &RECT {
+                            left: 0,
+                            top: 0,
+                            right: Width,
+                            bottom: Height,
+                        },
+                        Color,
+                    );
+                });
+            });
             0
         }
         _ => DefWindowProcW(Window, Message, Word, Long),
@@ -579,11 +762,30 @@ pub unsafe fn Sync() {
     let Ready = With(|State| !State.Window.is_null()).unwrap_or(false);
     ENABLED.store(Ready && Config.Switcher, Ordering::Relaxed);
     if !Config.Switcher {
-        ACTIVE.store(false, Ordering::Relaxed);
+        Close(false);
     }
 }
 
 pub unsafe fn Create(Instance: HINSTANCE) {
+    let BackdropClass = w16("LightbarSwitcherBackdrop");
+    register_class(Instance, &BackdropClass, Some(BackdropProc), 0);
+    let Backdrop = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+        BackdropClass.as_ptr(),
+        null(),
+        WS_POPUP,
+        0,
+        0,
+        0,
+        0,
+        null_mut(),
+        null_mut(),
+        Instance,
+        null(),
+    );
+    if Backdrop.is_null() {
+        return;
+    }
     let Class = w16("LightbarWindowSwitcher");
     register_class(Instance, &Class, Some(WindowProc), 0);
     let Window = CreateWindowExW(
@@ -595,7 +797,7 @@ pub unsafe fn Create(Instance: HINSTANCE) {
         0,
         0,
         0,
-        null_mut(),
+        Backdrop,
         null_mut(),
         Instance,
         null(),
@@ -604,9 +806,31 @@ pub unsafe fn Create(Instance: HINSTANCE) {
         STATE.with(|State| {
             *State.borrow_mut() = Some(crate::switcher::State {
                 Window,
+                Backdrop,
                 Session: None,
             })
         });
         Sync();
+    } else {
+        DestroyWindow(Backdrop);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn CursorPlacementClampsOnNegativeCoordinateDisplay() {
+        let Work = RECT {
+            left: -1920,
+            top: -50,
+            right: 0,
+            bottom: 990,
+        };
+        let Center = CursorOrigin(POINT { x: -1100, y: 450 }, Work, 800, 400);
+        assert_eq!((Center.x, Center.y), (-1500, 250));
+        let Corner = CursorOrigin(POINT { x: -10, y: -45 }, Work, 800, 400);
+        assert_eq!((Corner.x, Corner.y), (-800, -50));
     }
 }

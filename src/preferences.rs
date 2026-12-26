@@ -96,7 +96,7 @@ DefinePreferences! {
     PreviewWidth: i32 = 300, 5, "Preview width (px)", Number(120, 640);
     PreviewHeight: i32 = 180, 5, "Preview height (px)", Number(80, 480);
     SwitcherBackground: String = "#171b24".into(), 5, "Background color", Color;
-    SwitcherOpacity: i32 = 100, 5, "Opacity (%)", Number(30, 100);
+    SwitcherOpacity: i32 = 100, 5, "Background opacity (%)", Number(0, 100);
     SwitcherSpacing: i32 = 12, 5, "Preview spacing (px)", Number(4, 40);
     ShowTray: bool = true, 6, "Notification area icons", Toggle;
     ShowClock: bool = true, 6, "Clock", Toggle;

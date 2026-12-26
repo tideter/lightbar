@@ -1,5 +1,11 @@
 # Lightbar validation
 
+## Lightbar 0.3.3 follow-up
+
+The Windows x64 release passed 200 unit tests, with four upstream tests ignored. Live testing opened Alt+Tab on the cursor's monitor while the foreground window was on the other monitor. At 35% and 0% backdrop opacity, the DWM previews retained their exact source colors. Clicking a card's close button closed the source window and removed its preview while the switcher stayed open.
+
+Screen samples showed 19 distinct frames in a neighboring icon during dock magnification. Both adjacent icons grew, settled and returned to their original appearance after the pointer left. The release desktop suite passed fullscreen, auto-hide, settings, Alt+Tab and watchdog checks on two 96 DPI monitors. An earlier debug run timed out during the auto-hide check. The installer and portable ZIP contained identical application binaries and license files.
+
 ## Lightbar 0.3.2 follow-up
 
 The Windows x64 build passed 198 unit tests, with four upstream tests ignored. A clean Lightbar profile imported all 10 current Windows Start pins in their exported order and exposed each pin through the custom Start menu. In the native Start check, Explorer's own taskbar stayed within its two-pixel edge strip. A delayed automatic launch was suppressed after Quit, and running the executable directly started Lightbar again.

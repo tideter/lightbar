@@ -595,6 +595,8 @@ unsafe fn Preview(View: &View, Dc: HDC) {
                 if Index == 1 { ACCENT } else { BORDER },
                 P(1),
             );
+            let Close = RECT { left: X + W - P(14), top: Y, right: X + W - P(3), bottom: Y + Height };
+            text(Dc, "×", &Close, View.Font, SECONDARY, DT_CENTER | Flags);
         }
         return;
     }

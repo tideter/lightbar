@@ -11,6 +11,8 @@ Lightbar is a native Rust, Win32 and GDI taskbar and Start menu replacement for 
 
 Start stays at the leading edge, applications default to left alignment, and the tray and clock are at the trailing edge. The Task Manager button, CPU meter, custom Alt+Tab and hover magnification are opt-in. Auto-hide follows the Windows preference initially. The Settings app can select its own mode, reveal and hide delays, slide duration, floating inset, and fullscreen reveal policy.
 
+Lightbar Alt+Tab opens around the pointer and stays within that monitor's work area. Each preview has a close button. **Window Switcher → Background opacity** controls the backdrop while the previews stay opaque. **Auto-hide and Hover → Hover magnification** animates nearby icons with less enlargement farther from the pointer. The effect follows Windows' animation preference. [Windhawk dock animation reference](https://github.com/Ph0en1x-dev/windhawk-mods/blob/main/mods/taskbar-dock-animation.wh.cpp)
+
 Lightbar imports Explorer's pinned taskbar apps in their saved order when its own pin list starts empty. **Lightbar actions** in Settings can import missing Windows taskbar pins or refresh the custom Start menu from the Windows Start layout. The Start import keeps existing Lightbar pins after the Windows pins. Search follows the Windows taskbar setting by default and has a separate override in Lightbar settings.
 
 A running app with a matching Windows media session gets Previous, Play or Pause, and Next controls below its live thumbnail. The **Auto-hide and Hover** page contains the media control toggle.

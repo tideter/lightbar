@@ -1,7 +1,7 @@
 param([string]$Release = (Join-Path $PSScriptRoot '..\target\release'), [string]$Report, [int]$ExpectedWindowsPins = 0)
 
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+Add-Type -AssemblyName System.Windows.Forms,System.Drawing,UIAutomationClient
 Add-Type -ReferencedAssemblies System.Drawing.Common,System.Drawing.Primitives @"
 using System;
 using System.Runtime.InteropServices;
@@ -54,6 +54,13 @@ public static class LightbarTest {
                 if (image.GetPixel(x, y).ToArgb() == argb) return new Point { X = x, Y = y };
         return new Point { X = -1, Y = -1 };
     }
+    public static uint ImageHash(System.Drawing.Bitmap image) {
+        uint hash = 2166136261;
+        for (int row = 0; row < image.Height; row++)
+            for (int column = 0; column < image.Width; column++)
+                hash = unchecked((hash ^ (uint)image.GetPixel(column, row).ToArgb()) * 16777619);
+        return hash;
+    }
     public static bool Activate(IntPtr hwnd) {
         if (SetForegroundWindow(hwnd)) return true;
         uint ignored;
@@ -68,7 +75,9 @@ public static class LightbarTest {
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out Point point);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool GetLayeredWindowAttributes(IntPtr hwnd, out uint key, out byte alpha, out uint flags);
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] public static extern bool SystemParametersInfo(uint action, uint parameter, out int value, uint flags);
     [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, int flags, UIntPtr extra);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
     [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hwnd);
@@ -178,6 +187,18 @@ function Sample-Color($Rect, [Drawing.Color]$Color, [switch]$Position) {
         $Graphics.CopyFromScreen($Rect.Left, $Rect.Top, 0, 0, $Image.Size)
         if ($Position) { [LightbarTest]::FindColor($Image, $Color.ToArgb()) }
         else { [LightbarTest]::CountColor($Image, $Color.ToArgb()) }
+    } finally {
+        $Graphics.Dispose()
+        $Image.Dispose()
+    }
+}
+
+function Icon-Hash($Slot) {
+    $Image = [Drawing.Bitmap]::new([int]$Slot.Width - 4, [int]$Slot.Height - 4)
+    $Graphics = [Drawing.Graphics]::FromImage($Image)
+    try {
+        $Graphics.CopyFromScreen([int]$Slot.Left + 2, [int]$Slot.Top + 2, 0, 0, $Image.Size)
+        [LightbarTest]::ImageHash($Image)
     } finally {
         $Graphics.Dispose()
         $Image.Dispose()
@@ -295,6 +316,48 @@ try {
     Wait-Until 'settings exits after reset' { $SettingsProcess.Refresh(); $SettingsProcess.HasExited }
     Pass 'Native settings autosave, live apply, reopening, individual reset and process exit'
 
+    $BarUi = [System.Windows.Automation.AutomationElement]::FromHandle($Bar)
+    $Slots = @($BarUi.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition) |
+        Where-Object { $_.Current.AutomationId -like 'app:*' } |
+        ForEach-Object { $_.Current.BoundingRectangle } | Sort-Object Left)
+    if ($Slots.Count -ge 3) {
+        $Preferences.Magnification = 70
+        $Preferences.Thumbnails = $false
+        $Preferences.AppIcon = 24
+        $null = [LightbarTest]::SetCursorPos($Primary.Left + 200, $Primary.Top + 150)
+        Write-Preferences $Preferences
+        Start-Sleep -Milliseconds 250
+        $Slots = @($BarUi.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition) |
+            Where-Object { $_.Current.AutomationId -like 'app:*' } |
+            ForEach-Object { $_.Current.BoundingRectangle } | Sort-Object Left)
+        $LeftBefore = Icon-Hash $Slots[0]
+        $RightBefore = Icon-Hash $Slots[2]
+        $null = [LightbarTest]::SetCursorPos([int]($Slots[1].Left + $Slots[1].Width / 2), [int]($Slots[1].Top + $Slots[1].Height / 2))
+        [int]$Animations = 1
+        $null = [LightbarTest]::SystemParametersInfo(0x1042, 0, [ref]$Animations, 0)
+        $Samples = [Collections.Generic.HashSet[uint32]]::new()
+        $Timer = [Diagnostics.Stopwatch]::StartNew()
+        while ($Timer.ElapsedMilliseconds -lt 750) {
+            $null = $Samples.Add((Icon-Hash $Slots[0]))
+            Start-Sleep -Milliseconds 13
+        }
+        $LeftChanged = (Icon-Hash $Slots[0]) -ne $LeftBefore
+        $RightChanged = (Icon-Hash $Slots[2]) -ne $RightBefore
+        if (($Animations -ne 0 -and $Samples.Count -lt 3) -or !$LeftChanged -or !$RightChanged) {
+            throw "Unexpected dock hover frames. Windows animations $Animations, frames $($Samples.Count), left changed $LeftChanged, right changed $RightChanged."
+        }
+        $LeftSettled = Icon-Hash $Slots[0]
+        Start-Sleep -Milliseconds 180
+        if ((Icon-Hash $Slots[0]) -ne $LeftSettled) { throw 'Dock hover did not settle.' }
+        $null = [LightbarTest]::SetCursorPos($Primary.Left + 200, $Primary.Top + 150)
+        Wait-Until 'neighbor icons return to normal size' { (Icon-Hash $Slots[0]) -eq $LeftBefore -and (Icon-Hash $Slots[2]) -eq $RightBefore }
+        if ($Animations -ne 0) {
+            Pass "Dock hover animates adjacent icons on both sides ($($Samples.Count) distinct samples) and returns them to normal"
+        } else {
+            Pass 'Dock hover magnifies adjacent icons on both sides with Windows animations off'
+        }
+    }
+
     $Preferences.Floating = $true
     $Preferences.Radius = 12
     $Preferences.AutoHide = 2
@@ -341,7 +404,14 @@ try {
 
     $Preferences.AutoHide = 1
     $Preferences.Floating = $false
+    $Preferences.SwitcherOpacity = 35
     Write-Preferences $Preferences
+    $PointerMonitor = $AllScreens | Where-Object { !$_.Primary } | Select-Object -First 1
+    if (!$PointerMonitor) { $PointerMonitor = [Windows.Forms.Screen]::PrimaryScreen }
+    $Work = $PointerMonitor.WorkingArea
+    $CursorX = $Work.Left + [int]($Work.Width * 0.67)
+    $CursorY = $Work.Top + [int]($Work.Height * 0.37)
+    $null = [LightbarTest]::SetCursorPos($CursorX, $CursorY)
     $null = [LightbarTest]::Activate($One.Handle)
     Wait-Until 'first fixture foreground' { [LightbarTest]::GetForegroundWindow() -eq $One.Handle }
     Key 0x12
@@ -349,7 +419,25 @@ try {
     Wait-Until 'Alt+Tab overlay' { [LightbarTest]::IsWindowVisible([LightbarTest]::FindByClass('LightbarWindowSwitcher')) }
     $Overlay = [LightbarTest]::FindByClass('LightbarWindowSwitcher')
     Pass 'Keyboard shortcut opens the custom switcher'
+    $Rect = Bounds $Overlay
+    $Width = $Rect.Right - $Rect.Left
+    $Height = $Rect.Bottom - $Rect.Top
+    $ExpectedX = [Math]::Clamp($CursorX - ($Width -shr 1), $Work.Left, [Math]::Max($Work.Left, $Work.Right - $Width))
+    $ExpectedY = [Math]::Clamp($CursorY - ($Height -shr 1), $Work.Top, [Math]::Max($Work.Top, $Work.Bottom - $Height))
+    if ($Rect.Left -ne $ExpectedX -or [Math]::Abs($Rect.Top - $ExpectedY) -gt 3) {
+        throw "Alt+Tab was not placed at the pointer on its display. Wanted $ExpectedX,$ExpectedY and found $($Rect.Left),$($Rect.Top)."
+    }
+    Pass 'Alt+Tab is centered on the cursor and clamped to its monitor'
+    $Backdrop = [LightbarTest]::FindByClass('LightbarSwitcherBackdrop')
+    [uint32]$KeyColor = 0
+    [byte]$Alpha = 0
+    [uint32]$Flags = 0
+    if (![LightbarTest]::IsWindowVisible($Backdrop) -or
+        ![LightbarTest]::GetLayeredWindowAttributes($Backdrop, [ref]$KeyColor, [ref]$Alpha, [ref]$Flags) -or $Alpha -ne 89) {
+        throw 'Alt+Tab background opacity was not applied.'
+    }
     Wait-Until 'live thumbnail first frame' { (Sample-Color (Bounds $Overlay) $SecondColor) -gt 8 }
+    Pass 'Partially transparent switcher background preserves the source thumbnail colors'
     $NewColor = [Drawing.Color]::FromArgb(231, 122, 34)
     $Two.BackColor = $NewColor
     $Two.Refresh()
@@ -357,10 +445,11 @@ try {
     Pass 'Live DWM thumbnail changes while the switcher is open'
     $Rect = Bounds $Overlay
     $Card = Sample-Color $Rect $NewColor -Position
-    $PitchX = [Math]::Round(324 * $Dpi / 96)
-    $PitchY = [Math]::Round(232 * $Dpi / 96)
-    $Gap = [Math]::Round(12 * $Dpi / 96)
-    $Header = [Math]::Round(44 * $Dpi / 96)
+    $SwitcherDpi = [LightbarTest]::GetDpiForWindow($Overlay)
+    $Gap = [Math]::Round(12 * $SwitcherDpi / 96)
+    $PitchX = [Math]::Round(300 * $SwitcherDpi / 96) + 2 * $Gap
+    $PitchY = [Math]::Round(180 * $SwitcherDpi / 96) + [Math]::Round(40 * $SwitcherDpi / 96) + $Gap
+    $Header = [Math]::Round(44 * $SwitcherDpi / 96)
     $Columns = [int][Math]::Floor(($Rect.Right - $Rect.Left - $Gap) / $PitchX)
     $Column = [int][Math]::Floor(($Card.X - $Gap) / $PitchX)
     $Row = [int][Math]::Floor(($Card.Y - $Gap - $Header) / $PitchY)
@@ -394,6 +483,35 @@ try {
     Key 0x12 $true
     Wait-Until 'mouse selection activates clicked card' { [LightbarTest]::GetForegroundWindow() -eq $One.Handle }
     Pass 'Alt+Tab live DWM previews, arrow keys, Alt release, Escape and mouse selection'
+
+    $Preferences.SwitcherOpacity = 0
+    Write-Preferences $Preferences
+    Start-Sleep -Milliseconds 150
+    Key 0x12
+    Stroke 0x09
+    Wait-Until 'overlay opens with a transparent background' { [LightbarTest]::IsWindowVisible($Overlay) }
+    Wait-Until 'visible thumbnail at zero background opacity' { (Sample-Color (Bounds $Overlay) $NewColor) -gt 8 }
+    if (![LightbarTest]::GetLayeredWindowAttributes($Backdrop, [ref]$KeyColor, [ref]$Alpha, [ref]$Flags) -or $Alpha -ne 0) {
+        throw 'The switcher background is not fully transparent.'
+    }
+    $Rect = Bounds $Overlay
+    $Card = Sample-Color $Rect $NewColor -Position
+    $Column = [int][Math]::Floor(($Card.X - $Gap) / $PitchX)
+    $Row = [int][Math]::Floor(($Card.Y - $Gap - $Header) / $PitchY)
+    $CloseX = ($Column + 1) * $PitchX - [Math]::Round(19 * $SwitcherDpi / 96)
+    $CloseY = $Header + ($Row + 1) * $PitchY - [Math]::Round(19 * $SwitcherDpi / 96)
+    $Click = [IntPtr](([int]$CloseY -shl 16) -bor [int]$CloseX)
+    $null = [LightbarTest]::PostMessage($Overlay, 0x0202, $Zero, $Click)
+    Wait-Until 'card close closes its own window' { $Two.IsDisposed }
+    Wait-Until 'closed window removed from the open switcher' {
+        [LightbarTest]::IsWindowVisible($Overlay) -and (Sample-Color (Bounds $Overlay) $NewColor) -eq 0
+    }
+    Stroke 0x1B
+    Key 0x12 $true
+    Wait-Until 'both switcher layers hide' { ![LightbarTest]::IsWindowVisible($Overlay) -and ![LightbarTest]::IsWindowVisible($Backdrop) }
+    Pass 'Close button dismisses its window and updates the open switcher at zero background opacity'
+    $Two = Fixture 'Lightbar test window two' $SecondColor ($Primary.Left + 535) ($Primary.Top + 155)
+    $null = [LightbarTest]::Activate($One.Handle)
 
     $Preferences.Switcher = $false
     Write-Preferences $Preferences
