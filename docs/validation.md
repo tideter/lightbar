@@ -1,5 +1,11 @@
 # Lightbar validation
 
+## Lightbar 0.3.4 follow-up
+
+The Windows x64 build passed 201 unit tests, with four upstream tests ignored. A Windows Explorer resource check returned distinct 24 px and 48 px icons for the switcher label and preview fallback at 96 DPI.
+
+On two 96 DPI monitors, the release opened the switcher at the center of the cursor's monitor while the active window was on the other display. With fixed app pins in the test profile, moving from one side of the selected button to the other left the selected icon and both neighboring icons unchanged. The neighbors animated on entry and returned to their original size on exit. The portable ZIP and setup contained identical binaries and notices.
+
 ## Lightbar 0.3.3 follow-up
 
 The Windows x64 release passed 200 unit tests, with four upstream tests ignored. Live testing opened Alt+Tab on the cursor's monitor while the foreground window was on the other monitor. At 35% and 0% backdrop opacity, the DWM previews retained their exact source colors. Clicking a card's close button closed the source window and removed its preview while the switcher stayed open.

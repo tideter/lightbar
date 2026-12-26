@@ -11,6 +11,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_SWITCHER: u32 = WM_APP + 58;
+const WM_LOAD_ICONS: u32 = WM_APP + 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const FORWARD: usize = 1;
 const BACK: usize = 2;
@@ -21,6 +22,8 @@ const ESCAPE: usize = 6;
 const BLUE: COLORREF = rgb(113, 179, 255);
 const TEXT: COLORREF = rgb(235, 239, 247);
 const CARD_RADIUS: i32 = 12;
+const LABEL_ICON_SIZE: i32 = 24;
+const PLACEHOLDER_ICON_SIZE: i32 = 48;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -29,11 +32,28 @@ static EAT: AtomicU32 = AtomicU32::new(0);
 struct Card {
     Window: HWND,
     Title: String,
-    Icon: HICON,
+    Icons: CardIcons,
     Thumbnail: isize,
     Rect: RECT,
     Preview: RECT,
     Close: RECT,
+}
+
+struct CardIcons {
+    Label: HICON,
+    Placeholder: HICON,
+}
+
+impl Drop for CardIcons {
+    fn drop(&mut self) {
+        for Icon in [self.Label, self.Placeholder] {
+            if !Icon.is_null() {
+                unsafe {
+                    DestroyIcon(Icon);
+                }
+            }
+        }
+    }
 }
 
 impl Drop for Card {
@@ -41,9 +61,6 @@ impl Drop for Card {
         unsafe {
             if self.Thumbnail != 0 {
                 DwmUnregisterThumbnail(self.Thumbnail);
-            }
-            if !self.Icon.is_null() {
-                DestroyIcon(self.Icon);
             }
         }
     }
@@ -80,6 +97,7 @@ struct State {
     Window: HWND,
     Backdrop: HWND,
     Session: Option<Session>,
+    IconGeneration: usize,
 }
 
 thread_local! {
@@ -162,10 +180,10 @@ unsafe extern "system" fn Collect(Window: HWND, Arg: LPARAM) -> BOOL {
     1
 }
 
-fn CursorOrigin(Pointer: POINT, Work: RECT, Width: i32, Height: i32) -> POINT {
+fn CenterOnMonitor(Work: RECT, Width: i32, Height: i32) -> POINT {
     POINT {
-        x: (Pointer.x - Width / 2).clamp(Work.left, (Work.right - Width).max(Work.left)),
-        y: (Pointer.y - Height / 2).clamp(Work.top, (Work.bottom - Height).max(Work.top)),
+        x: Work.left + (Work.right - Work.left - Width).max(0) / 2,
+        y: Work.top + (Work.bottom - Work.top - Height).max(0) / 2,
     }
 }
 
@@ -188,8 +206,7 @@ unsafe fn Open(Command: usize) {
     };
 
     let mut Pointer = POINT { x: 0, y: 0 };
-    let HasPointer = GetCursorPos(&mut Pointer) != 0;
-    let Monitor = if HasPointer {
+    let Monitor = if GetCursorPos(&mut Pointer) != 0 {
         MonitorFromPoint(Pointer, MONITOR_DEFAULTTONEAREST)
     } else {
         MonitorFromWindow(Foreground, MONITOR_DEFAULTTOPRIMARY)
@@ -202,12 +219,6 @@ unsafe fn Open(Command: usize) {
         return;
     }
     let Work = Info.rcWork;
-    if !HasPointer {
-        Pointer = POINT {
-            x: (Work.left + Work.right) / 2,
-            y: (Work.top + Work.bottom) / 2,
-        };
-    }
     let (mut Dpi, mut DpiY) = (96, 96);
     if GetDpiForMonitor(Monitor, MDT_EFFECTIVE_DPI, &mut Dpi, &mut DpiY) != 0 || Dpi == 0 {
         Dpi = 96;
@@ -226,7 +237,7 @@ unsafe fn Open(Command: usize) {
     let Capacity = Columns * Rows;
     let Width = Columns as i32 * (CellWidth + Gap) + Gap;
     let Height = Rows as i32 * (CellHeight + Gap) + Gap + Header;
-    let Origin = CursorOrigin(Pointer, Work, Width, Height);
+    let Origin = CenterOnMonitor(Work, Width, Height);
 
     let Some((Window, Backdrop)) = With(|State| {
         State.Session = Some(Session {
@@ -388,7 +399,6 @@ unsafe fn UpdatePage() {
                         Thumbnail = 0;
                     }
                 }
-                let Icon = crate::bar::SwitcherIcon(Source);
                 let Title = crate::bar::window_title(Source);
                 let Title = if Title.is_empty() {
                     "Untitled window".into()
@@ -398,7 +408,10 @@ unsafe fn UpdatePage() {
                 Session.Cards.push(Card {
                     Window: Source,
                     Title,
-                    Icon,
+                    Icons: CardIcons {
+                        Label: null_mut(),
+                        Placeholder: null_mut(),
+                    },
                     Thumbnail,
                     Rect,
                     Preview,
@@ -406,9 +419,67 @@ unsafe fn UpdatePage() {
                 });
             }
             ClipForeground(State.Window, Session);
+            State.IconGeneration = State.IconGeneration.wrapping_add(1);
+            PostMessageW(State.Window, WM_LOAD_ICONS, State.IconGeneration, 0);
         }
         InvalidateRect(State.Window, null(), 0);
     });
+}
+
+fn PlaceholderSize(Card: &Card, Dpi: u32) -> i32 {
+    px(Dpi, PLACEHOLDER_ICON_SIZE)
+        .min(Card.Preview.bottom - Card.Preview.top)
+        .min(Card.Preview.right - Card.Preview.left)
+}
+
+unsafe fn LoadPageIcons(Window: HWND, Generation: usize) {
+    let Requests = With(|State| {
+        let Session = State
+            .Session
+            .as_ref()
+            .filter(|_| State.IconGeneration == Generation)?;
+        let Icons: Vec<_> = Session
+            .Cards
+            .iter()
+            .map(|Card| {
+                let Size = PlaceholderSize(Card, Session.Dpi);
+                (
+                    Card.Window,
+                    (Card.Thumbnail == 0 && Size > 0).then_some(Size),
+                )
+            })
+            .collect();
+        Some((Session.Dpi, Icons))
+    })
+    .flatten();
+    let Some((Dpi, Requests)) = Requests else {
+        return;
+    };
+    let Icons = Requests
+        .into_iter()
+        .map(|(Source, Size)| {
+            let (Label, Placeholder) =
+                crate::bar::SwitcherIcons(Source, px(Dpi, LABEL_ICON_SIZE), Size, Dpi);
+            CardIcons { Label, Placeholder }
+        })
+        .collect::<Vec<_>>();
+    let Applied = With(|State| {
+        let Some(Session) = State
+            .Session
+            .as_mut()
+            .filter(|_| State.IconGeneration == Generation)
+        else {
+            return false;
+        };
+        for (Card, Icons) in Session.Cards.iter_mut().zip(Icons) {
+            Card.Icons = Icons;
+        }
+        true
+    })
+    .unwrap_or(false);
+    if Applied {
+        InvalidateRect(Window, null(), 0);
+    }
 }
 
 fn HeaderBounds(Session: &Session) -> RECT {
@@ -560,35 +631,35 @@ unsafe fn Paint(Window: HWND) {
                     if Selected { rgb(39, 55, 76) } else { Surface },
                     Radius - Inset,
                 );
-                let Size = px(Session.Dpi, 19);
+                let Size = px(Session.Dpi, LABEL_ICON_SIZE);
                 let IconX = Inside.left + px(Session.Dpi, 10);
                 let IconY = (Card.Preview.bottom + Card.Rect.bottom - Size) / 2;
-                if !Card.Icon.is_null() {
+                if !Card.Icons.Label.is_null() {
                     DrawIconEx(
                         Dc,
                         IconX,
                         IconY,
-                        Card.Icon,
+                        Card.Icons.Label,
                         Size,
                         Size,
                         0,
                         null_mut(),
                         DI_NORMAL,
                     );
-                    if Card.Thumbnail == 0 {
-                        let Large = px(Session.Dpi, 44).min(Card.Preview.bottom - Card.Preview.top);
-                        DrawIconEx(
-                            Dc,
-                            (Card.Preview.left + Card.Preview.right - Large) / 2,
-                            (Card.Preview.top + Card.Preview.bottom - Large) / 2,
-                            Card.Icon,
-                            Large,
-                            Large,
-                            0,
-                            null_mut(),
-                            DI_NORMAL,
-                        );
-                    }
+                }
+                if !Card.Icons.Placeholder.is_null() {
+                    let Large = PlaceholderSize(Card, Session.Dpi);
+                    DrawIconEx(
+                        Dc,
+                        (Card.Preview.left + Card.Preview.right - Large) / 2,
+                        (Card.Preview.top + Card.Preview.bottom - Large) / 2,
+                        Card.Icons.Placeholder,
+                        Large,
+                        Large,
+                        0,
+                        null_mut(),
+                        DI_NORMAL,
+                    );
                 }
                 let Title = RECT {
                     left: IconX + Size + px(Session.Dpi, 9),
@@ -629,6 +700,10 @@ unsafe extern "system" fn WindowProc(
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             Paint(Window);
+            0
+        }
+        WM_LOAD_ICONS => {
+            LoadPageIcons(Window, Word);
             0
         }
         WM_MOUSEMOVE => {
@@ -808,6 +883,7 @@ pub unsafe fn Create(Instance: HINSTANCE) {
                 Window,
                 Backdrop,
                 Session: None,
+                IconGeneration: 0,
             })
         });
         Sync();
@@ -821,16 +897,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn CursorPlacementClampsOnNegativeCoordinateDisplay() {
+    fn CentersWithinTheWorkAreaOnANegativeCoordinateMonitor() {
         let Work = RECT {
             left: -1920,
             top: -50,
             right: 0,
             bottom: 990,
         };
-        let Center = CursorOrigin(POINT { x: -1100, y: 450 }, Work, 800, 400);
-        assert_eq!((Center.x, Center.y), (-1500, 250));
-        let Corner = CursorOrigin(POINT { x: -10, y: -45 }, Work, 800, 400);
-        assert_eq!((Corner.x, Corner.y), (-800, -50));
+        let Center = CenterOnMonitor(Work, 800, 400);
+        assert_eq!((Center.x, Center.y), (-1360, 270));
     }
 }

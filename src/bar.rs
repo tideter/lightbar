@@ -1317,16 +1317,34 @@ pub(crate) unsafe fn window_icon(h: HWND) -> HICON {
     LoadIconW(null_mut(), IDI_APPLICATION)
 }
 
-pub(crate) unsafe fn SwitcherIcon(Window: HWND) -> HICON {
-    let Cached = with(|State| State.groups.iter().find(|Group| Group.windows.contains(&Window)).map(|Group| Group.icon)).flatten();
-    let Icon = Cached.filter(|Icon| !Icon.is_null()).unwrap_or_else(|| {
-        for Index in [GCLP_HICON, GCLP_HICONSM] {
-            let Icon = GetClassLongPtrW(Window, Index) as HICON;
-            if !Icon.is_null() { return Icon }
-        }
-        LoadIconW(null_mut(), IDI_APPLICATION)
+pub(crate) unsafe fn SwitcherIcons(Window: HWND, LabelSize: i32, PlaceholderSize: Option<i32>, Dpi: u32) -> (HICON, HICON) {
+    let Known = with(|State| State.groups.iter().find(|Group| Group.windows.contains(&Window))
+        .map(|Group| (Group.slot.clone(), Group.key.clone(), Group.exe.clone()))).flatten();
+    let (Slot, Key, Exe) = Known.unwrap_or_else(|| {
+        let (Exe, Package) = process_info(Window);
+        let Explicit = crate::apps::window_app_id(Window);
+        let Key = key_of(Explicit.as_deref(), Package.as_deref(), Exe.as_deref()).unwrap_or_default();
+        (Key.clone(), Key, Exe)
     });
-    CopyIcon(Icon)
+    let Label = AppGroupIcon(&Slot, &Key, Exe.as_deref(), LabelSize);
+    let Placeholder = PlaceholderSize.map(|Size| AppGroupIcon(&Slot, &Key, Exe.as_deref(), Size));
+    if !Label.is_null() && Placeholder.is_none_or(|Icon| !Icon.is_null()) {
+        return (Label, Placeholder.unwrap_or(null_mut()));
+    }
+
+    let mut Result = 0;
+    let WindowIcon = if SendMessageTimeoutW(Window, WM_GETICON, ICON_BIG as usize, Dpi as LPARAM, SMTO_ABORTIFHUNG | SMTO_BLOCK, 35, &mut Result) != 0 && Result != 0 {
+        Result as HICON
+    } else {
+        [GCLP_HICON, GCLP_HICONSM].into_iter().map(|Index| GetClassLongPtrW(Window, Index) as HICON)
+            .find(|Icon| !Icon.is_null()).unwrap_or_else(|| LoadIconW(null_mut(), IDI_APPLICATION))
+    };
+    let AtSize = |Icon: HICON, Size| {
+        if !Icon.is_null() { return Icon; }
+        let Scaled = CopyImage(WindowIcon, IMAGE_ICON, Size, Size, LR_COPYFROMRESOURCE) as HICON;
+        if Scaled.is_null() { CopyIcon(WindowIcon) } else { Scaled }
+    };
+    (AtSize(Label, LabelSize), Placeholder.zip(PlaceholderSize).map_or(null_mut(), |(Icon, Size)| AtSize(Icon, Size)))
 }
 
 /// Gruppenschlüssel eines Fensters (siehe `key_of`), notfalls das Fenster selbst.
@@ -1351,7 +1369,7 @@ impl Drop for DockIcon {
 
 struct DockHover {
     Bar: HWND,
-    Pointer: Option<i32>,
+    Selected: Option<usize>,
     Running: bool,
     Icons: HashMap<String, DockIcon>,
 }
@@ -1365,13 +1383,9 @@ fn AppIconBounds(Rect: &RECT, Dpi: u32, Limit: i32) -> (i32, i32) {
     (Limit.min(Across - px(Dpi, 8)), Across - px(Dpi, 4))
 }
 
-fn DockWeight(Pointer: i32, Center: i32, Span: i32) -> f32 {
-    let Progress = (1.0 - Pointer.abs_diff(Center) as f32 / (Span.max(1) as f32 * 2.4)).max(0.0);
+fn DockWeight(Distance: usize) -> f32 {
+    let Progress = (1.0 - Distance as f32 / 2.4).max(0.0);
     Progress * Progress * (3.0 - 2.0 * Progress)
-}
-
-fn DockSpan(Vertical: bool, Rect: &RECT) -> i32 {
-    along(Vertical, Rect.right - Rect.left, Rect.bottom - Rect.top)
 }
 
 unsafe fn ClearDockHover(Bar: HWND) {
@@ -1389,20 +1403,24 @@ unsafe fn ClearDockHover(Bar: HWND) {
     }
 }
 
-unsafe fn TrackDockHover(Bar: HWND, Pointer: Option<i32>) {
+unsafe fn TrackDockHover(Bar: HWND, Target: Hit) {
     let Config = crate::preferences::Get();
     if Config.Magnification == 0 || Config.GamingMode { return; }
+    let Selected = match Target {
+        Hit::Task(Index) => Some(Index),
+        _ => None,
+    };
     let (Previous, Start) = DOCK_HOVER.with(|Hover| {
         let mut Hover = Hover.borrow_mut();
         let mut Previous = None;
         if !Hover.as_ref().is_some_and(|Hover| Hover.Bar == Bar) {
-            if Pointer.is_none() { return (None, false); }
+            if Selected.is_none() { return (None, false); }
             Previous = Hover.take().map(|Hover| Hover.Bar);
-            *Hover = Some(DockHover { Bar, Pointer: None, Running: false, Icons: HashMap::new() });
+            *Hover = Some(DockHover { Bar, Selected: None, Running: false, Icons: HashMap::new() });
         }
         let Hover = Hover.as_mut().unwrap();
-        if Hover.Pointer == Pointer { return (Previous, false); }
-        Hover.Pointer = Pointer;
+        if Hover.Selected == Selected { return (Previous, false); }
+        Hover.Selected = Selected;
         (Previous, !std::mem::replace(&mut Hover.Running, true))
     });
     if let Some(Previous) = Previous {
@@ -1428,7 +1446,6 @@ unsafe fn StepDockHover(Bar: HWND) {
         return;
     };
     let Config = crate::preferences::Get();
-    let Vertical = crate::display::edge().vertical();
     let Dpi = bar_dpi(Bar);
     let Base = px(Dpi, Geometry::From(&Config).Metrics(bar_size()).icon);
     let Animate = animations_enabled();
@@ -1437,19 +1454,14 @@ unsafe fn StepDockHover(Bar: HWND) {
     let Running = DOCK_HOVER.with(|Hover| {
         let mut Hover = Hover.borrow_mut();
         let Some(Hover) = Hover.as_mut().filter(|Hover| Hover.Bar == Bar) else { return false; };
-        let Pointer = Hover.Pointer.filter(|&Pointer| {
-            Layout.tasks.first().zip(Layout.tasks.last()).is_some_and(|(First, Last)| {
-                Pointer >= lead(Vertical, First) && Pointer < lead(Vertical, Last) + DockSpan(Vertical, Last)
-            })
-        });
-        Hover.Pointer = Pointer;
+        let Selected = Hover.Selected.filter(|&Selected| Selected < Layout.tasks.len());
         for Icon in Hover.Icons.values_mut() { Icon.Visible = false; }
         let mut Running = false;
         with(|State| {
-            for (Group, Rect) in State.groups.iter().zip(&Layout.tasks) {
+            for (Index, (Group, Rect)) in State.groups.iter().zip(&Layout.tasks).enumerate() {
                 let (Normal, Limit) = AppIconBounds(Rect, Dpi, Base);
                 let Max = ((Normal * (100 + Config.Magnification) + 50) / 100).min(Limit);
-                let Weight = Pointer.map_or(0.0, |Pointer| DockWeight(Pointer, mid(Vertical, Rect), DockSpan(Vertical, Rect) + px(Dpi, BTN_GAP + Config.Spacing)));
+                let Weight = Selected.map_or(0.0, |Selected| DockWeight(Index.abs_diff(Selected)));
                 let Target = Normal as f32 + (Max - Normal).max(0) as f32 * Weight;
                 if Target.round() <= Normal as f32 && !Hover.Icons.contains_key(&Group.slot) { continue; }
                 let Icon = Hover.Icons.entry(Group.slot.clone()).or_insert(DockIcon {
@@ -1493,26 +1505,29 @@ unsafe fn StepDockHover(Bar: HWND) {
     if IsRectEmpty(&Dirty) == 0 { InvalidateRect(Bar, &Dirty, 0); }
 }
 
-unsafe fn group_icon(slot: &str, key: &str, exe: Option<&str>, sample: Option<HWND>, size: i32) -> (HICON, bool) {
+unsafe fn AppGroupIcon(slot: &str, key: &str, exe: Option<&str>, size: i32) -> HICON {
     if let Some(File) = crate::windows_pins::Find(slot).and_then(|Shortcut| crate::windows_pins::File(&Shortcut)) {
         let Icon = crate::apps::shell_hicon(&File.to_string_lossy(), size);
         if !Icon.is_null() {
-            return (Icon, true);
+            return Icon;
         }
     }
     if let Some(id) = key.strip_prefix("aumid:") {
         let icon = crate::apps::shell_hicon(&format!("shell:AppsFolder\\{id}"), size);
         if !icon.is_null() {
-            return (icon, true);
+            return icon;
         }
     }
     if let Some(exe) = exe.filter(|e| !e.ends_with("applicationframehost.exe")) {
         let source = if Path::new(exe).exists() { Some(exe.to_string()) } else { icon_source(exe) };
-        let icon = source.map(|p| exe_icon(&p, size)).unwrap_or(null_mut());
-        if !icon.is_null() {
-            return (icon, true);
-        }
+        return source.map(|p| exe_icon(&p, size)).unwrap_or(null_mut());
     }
+    null_mut()
+}
+
+unsafe fn group_icon(slot: &str, key: &str, exe: Option<&str>, sample: Option<HWND>, size: i32) -> (HICON, bool) {
+    let Icon = AppGroupIcon(slot, key, exe, size);
+    if !Icon.is_null() { return (Icon, true); }
     match sample {
         Some(h) => (window_icon(h), false),
         None => (LoadIconW(null_mut(), IDI_APPLICATION), false),
@@ -6099,14 +6114,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             let (x, y) = xy(lp);
             if drag_move(hwnd, x, y) {
-                TrackDockHover(hwnd, None);
+                TrackDockHover(hwnd, Hit::None);
                 return 0;
             }
             let h = hit_at(hwnd, x, y);
-            let WithinApps = matches!(h, Hit::Task(_)) || (h == Hit::None && DOCK_HOVER.with(|Hover|
-                Hover.borrow().as_ref().is_some_and(|Hover| Hover.Bar == hwnd && Hover.Pointer.is_some())));
-            let Pointer = WithinApps.then(|| along(crate::display::edge().vertical(), x, y));
-            TrackDockHover(hwnd, Pointer);
+            TrackDockHover(hwnd, h);
             let (changed, start_tracking) = with(|s| {
                 let changed = s.hover != h || s.hover_hwnd != hwnd;
                 s.hover = h;
@@ -6149,7 +6161,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_MOUSELEAVE => {
-            TrackDockHover(hwnd, None);
+            TrackDockHover(hwnd, Hit::None);
             // Automatisch ausblenden: Ab jetzt läuft die Verzögerung.
             autohide_left(hwnd);
             KillTimer(hwnd, TIMER_TIP);
@@ -6802,13 +6814,35 @@ mod tests {
 
     #[test]
     fn DockMagnificationFallsOffAcrossAdjacentSlots() {
-        let Center = DockWeight(100, 100, 44);
-        let Neighbor = DockWeight(100, 144, 44);
-        let Second = DockWeight(100, 188, 44);
+        let Center = DockWeight(0);
+        let Neighbor = DockWeight(1);
+        let Second = DockWeight(2);
         assert_eq!(Center, 1.0);
-        assert_eq!(Neighbor, DockWeight(100, 56, 44));
         assert!(Center > Neighbor && Neighbor > Second && Second > 0.0);
-        assert_eq!(DockWeight(100, 232, 44), 0.0);
+        assert_eq!(DockWeight(3), 0.0);
+    }
+
+    #[test]
+    fn SwitcherAppResourcesProvideIconsAtBothDisplaySizes() {
+        let Root = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let Exe = Root.join("explorer.exe");
+        let Exe = Exe.to_string_lossy();
+        unsafe {
+            for Size in [24, 48] {
+                let Icon = AppGroupIcon("", "", Some(&Exe), Size);
+                assert!(!Icon.is_null());
+                let mut Info: ICONINFO = zeroed();
+                let mut Bitmap: BITMAP = zeroed();
+                let HasInfo = GetIconInfo(Icon, &mut Info) != 0;
+                let Read = HasInfo && GetObjectW(Info.hbmColor, size_of::<BITMAP>() as i32,
+                    (&mut Bitmap as *mut BITMAP).cast()) != 0;
+                DeleteObject(Info.hbmColor);
+                DeleteObject(Info.hbmMask);
+                DestroyIcon(Icon);
+                assert!(Read);
+                assert_eq!((Bitmap.bmWidth, Bitmap.bmHeight), (Size, Size));
+            }
+        }
     }
 
     #[test]

@@ -216,6 +216,10 @@ $Profile = Join-Path $env:TEMP ('Lightbar-smoke-' + [guid]::NewGuid().ToString()
 $TaskDir = Join-Path $Profile 'Lightbar'
 $null = New-Item $TaskDir -ItemType Directory
 Set-Content (Join-Path $TaskDir 'monitors.txt') 'new=1' -Encoding ascii
+if ($ExpectedWindowsPins -eq 0) {
+    $FixturePins = @('charmap.exe', 'msconfig.exe', 'resmon.exe') | ForEach-Object { Join-Path $env:SystemRoot "System32\$_" }
+    Set-Content (Join-Path $TaskDir 'taskbar.txt') $FixturePins -Encoding ascii
+}
 $ConfigPath = Join-Path $TaskDir 'taskbar.json'
 $Primary = [Windows.Forms.Screen]::PrimaryScreen.Bounds
 $AllScreens = [Windows.Forms.Screen]::AllScreens
@@ -346,9 +350,26 @@ try {
         if (($Animations -ne 0 -and $Samples.Count -lt 3) -or !$LeftChanged -or !$RightChanged) {
             throw "Unexpected dock hover frames. Windows animations $Animations, frames $($Samples.Count), left changed $LeftChanged, right changed $RightChanged."
         }
+        $StableSince = [Diagnostics.Stopwatch]::StartNew()
         $LeftSettled = Icon-Hash $Slots[0]
-        Start-Sleep -Milliseconds 180
-        if ((Icon-Hash $Slots[0]) -ne $LeftSettled) { throw 'Dock hover did not settle.' }
+        Wait-Until 'dock hover frame stays stable' {
+            $Current = Icon-Hash $Slots[0]
+            if ($Current -ne $LeftSettled) {
+                $script:LeftSettled = $Current
+                $StableSince.Restart()
+            }
+            $StableSince.ElapsedMilliseconds -ge 220
+        }
+        $SelectedSettled = Icon-Hash $Slots[1]
+        $RightSettled = Icon-Hash $Slots[2]
+        foreach ($Offset in @(4, ([int]$Slots[1].Width - 4))) {
+            $null = [LightbarTest]::SetCursorPos([int]$Slots[1].Left + $Offset, [int]($Slots[1].Top + $Slots[1].Height / 2))
+            Start-Sleep -Milliseconds 220
+            if ((Icon-Hash $Slots[0]) -ne $LeftSettled -or (Icon-Hash $Slots[1]) -ne $SelectedSettled -or (Icon-Hash $Slots[2]) -ne $RightSettled) {
+                throw 'Moving within the selected icon changed the dock magnification.'
+            }
+        }
+        Pass 'Dock magnification stays anchored while the pointer moves within the selected app'
         $null = [LightbarTest]::SetCursorPos($Primary.Left + 200, $Primary.Top + 150)
         Wait-Until 'neighbor icons return to normal size' { (Icon-Hash $Slots[0]) -eq $LeftBefore -and (Icon-Hash $Slots[2]) -eq $RightBefore }
         if ($Animations -ne 0) {
@@ -422,12 +443,12 @@ try {
     $Rect = Bounds $Overlay
     $Width = $Rect.Right - $Rect.Left
     $Height = $Rect.Bottom - $Rect.Top
-    $ExpectedX = [Math]::Clamp($CursorX - ($Width -shr 1), $Work.Left, [Math]::Max($Work.Left, $Work.Right - $Width))
-    $ExpectedY = [Math]::Clamp($CursorY - ($Height -shr 1), $Work.Top, [Math]::Max($Work.Top, $Work.Bottom - $Height))
+    $ExpectedX = $Work.Left + ([Math]::Max(0, $Work.Width - $Width) -shr 1)
+    $ExpectedY = $Work.Top + ([Math]::Max(0, $Work.Height - $Height) -shr 1)
     if ($Rect.Left -ne $ExpectedX -or [Math]::Abs($Rect.Top - $ExpectedY) -gt 3) {
-        throw "Alt+Tab was not placed at the pointer on its display. Wanted $ExpectedX,$ExpectedY and found $($Rect.Left),$($Rect.Top)."
+        throw "Alt+Tab was not centered on the pointer's display. Wanted $ExpectedX,$ExpectedY and found $($Rect.Left),$($Rect.Top)."
     }
-    Pass 'Alt+Tab is centered on the cursor and clamped to its monitor'
+    Pass 'Alt+Tab is centered on the monitor under the pointer'
     $Backdrop = [LightbarTest]::FindByClass('LightbarSwitcherBackdrop')
     [uint32]$KeyColor = 0
     [byte]$Alpha = 0
