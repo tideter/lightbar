@@ -1,4 +1,10 @@
-# Lightbar 0.3.0 validation
+# Lightbar validation
+
+## Lightbar 0.3.2 follow-up
+
+The Windows x64 build passed 198 unit tests, with four upstream tests ignored. A clean Lightbar profile imported all 10 current Windows Start pins in their exported order and exposed each pin through the custom Start menu. In the native Start check, Explorer's own taskbar stayed within its two-pixel edge strip. A delayed automatic launch was suppressed after Quit, and running the executable directly started Lightbar again.
+
+The desktop regression run verified bottom-edge placement and maximized-window clearance, settings persistence, floating auto-hide, borderless fullscreen behavior, live DWM previews and selection in Alt+Tab, watchdog recovery, and restoration of the Explorer taskbar on exit. Both connected displays were at 96 DPI. A full reboot and elevated application window coverage remain unverified.
 
 ## Lightbar 0.3.1 follow-up
 

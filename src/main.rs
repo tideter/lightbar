@@ -42,6 +42,7 @@ mod usage;
 mod util;
 mod watchdog;
 mod windows_pins;
+mod windows_start_pins;
 
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
@@ -68,20 +69,6 @@ unsafe fn dark_menus() {
     if let Some(f) = GetProcAddress(lib, 136usize as *const u8) {
         let flush: unsafe extern "system" fn() = std::mem::transmute(f);
         flush();
-    }
-}
-
-/// RegisterApplicationRestart (kernel32). Ohne Befehlszeile: normaler Start.
-unsafe fn register_restart() {
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn RegisterApplicationRestart(command_line: *const u16, flags: u32) -> i32;
-    }
-    const RESTART_NO_CRASH: u32 = 1;
-    const RESTART_NO_HANG: u32 = 2;
-    let hr = RegisterApplicationRestart(null(), RESTART_NO_CRASH | RESTART_NO_HANG);
-    if hr != 0 {
-        util::log(&format!("RegisterApplicationRestart fehlgeschlagen (0x{hr:X})"));
     }
 }
 
@@ -202,10 +189,11 @@ fn main() {
         if GetLastError() == ERROR_ALREADY_EXISTS {
             std::process::exit(watchdog::EXIT_MUTEX_BUSY);
         }
-        // Nach einem Update oder Neustart durch den Restart Manager (Installer,
-        // Windows Update) Lightbar wieder starten. Abstürze und Hänger
-        // übernimmt der Wächter, deshalb dafür kein Neustart durch Windows.
-        register_restart();
+        if shell::AutomaticStart() {
+            if shell::QuitRequested() { return }
+        } else {
+            shell::AllowManualStart();
+        }
         // Wächter gleich zu Beginn, damit auch ein Absturz beim Hochfahren
         // auffällt. Vom Wächter neu gestartet: Der bewacht uns schon. Den Merker
         // entfernen, damit ihn von hier gestartete Programme nicht erben.
@@ -237,6 +225,7 @@ fn main() {
         switcher::Create(inst);
         keyhook::spawn();
         shell::takeover();
+        bar::FinishTakeover();
         bar::schedule_rehide();
 
         let mut msg: MSG = zeroed();

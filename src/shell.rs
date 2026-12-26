@@ -25,6 +25,51 @@ fn state_file() -> Option<PathBuf> {
     Some(crate::util::data_dir()?.join("explorer-taskbar-state"))
 }
 
+const SESSION_KEY: &str = "Software\\LightbarRuntime";
+
+fn SessionValue() -> Vec<u16> {
+    let mut Session = 0;
+    unsafe {
+        windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId(std::process::id(), &mut Session);
+    }
+    w16(&format!("Quit-{Session}"))
+}
+
+pub fn QuitThisSession() {
+    unsafe {
+        let mut Key = std::ptr::null_mut();
+        if RegCreateKeyExW(HKEY_CURRENT_USER, w16(SESSION_KEY).as_ptr(), 0, null(), REG_OPTION_VOLATILE,
+            KEY_SET_VALUE, null(), &mut Key, null_mut()) == 0
+        {
+            RegSetValueExW(Key, SessionValue().as_ptr(), 0, REG_DWORD, 1u32.to_le_bytes().as_ptr(), 4);
+            RegCloseKey(Key);
+        }
+    }
+}
+
+pub fn QuitRequested() -> bool {
+    unsafe {
+        let mut Value = 0u32;
+        let mut Size = 4;
+        RegGetValueW(HKEY_CURRENT_USER, w16(SESSION_KEY).as_ptr(), SessionValue().as_ptr(),
+            RRF_RT_REG_DWORD, null_mut(), (&mut Value as *mut u32).cast(), &mut Size) == 0 && Value == 1
+    }
+}
+
+pub fn AllowManualStart() {
+    unsafe {
+        let mut Key = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, w16(SESSION_KEY).as_ptr(), 0, KEY_SET_VALUE, &mut Key) == 0 {
+            RegDeleteValueW(Key, SessionValue().as_ptr());
+            RegCloseKey(Key);
+        }
+    }
+}
+
+pub fn AutomaticStart() -> bool {
+    std::env::args().nth(1).as_deref() == Some(AUTOSTART_ARG) || std::env::var_os(crate::watchdog::WATCHED).is_some()
+}
+
 /// Gemerkter Originalzustand (ABM_GETSTATE-Wert). `None`, wenn die Datei
 /// fehlt oder unlesbar/kaputt ist.
 fn read_state() -> Option<u32> {
@@ -218,6 +263,36 @@ pub unsafe fn announce_tray() {
 pub fn own_announce_recent() -> bool {
     let at = OWN_ANNOUNCE.load(Ordering::Relaxed);
     at != 0 && unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }.saturating_sub(at) < 2000
+}
+
+pub fn OwnsExplorerBar(Window: HWND) -> bool {
+    active() && unsafe { !GetPropW(Window, w16(HIDDEN_PROP).as_ptr()).is_null() }
+}
+
+pub unsafe fn ExplorerInset(Monitor: RECT, Edge: crate::display::Edge, Candidate: RECT) -> bool {
+    use crate::display::Edge::*;
+    use windows_sys::Win32::Graphics::Gdi::{MonitorFromRect, MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+    if !active() { return false }
+    let Handle = MonitorFromRect(&Monitor, MONITOR_DEFAULTTONEAREST);
+    explorer_bars().into_iter().any(|Window| {
+        if MonitorFromWindow(Window, MONITOR_DEFAULTTONEAREST) != Handle || !OwnsExplorerBar(Window) { return false }
+        let mut Bounds: RECT = std::mem::zeroed();
+        if GetWindowRect(Window, &mut Bounds) == 0 { return false }
+        let Width = Bounds.right - Bounds.left;
+        let Height = Bounds.bottom - Bounds.top;
+        let Outer = match Edge {
+            Bottom if Width >= (Monitor.right - Monitor.left) / 2 && Bounds.bottom >= Monitor.bottom =>
+                Monitor.bottom - Candidate.bottom == Height,
+            Top if Width >= (Monitor.right - Monitor.left) / 2 && Bounds.top <= Monitor.top =>
+                Candidate.top - Monitor.top == Height,
+            Left if Height >= (Monitor.bottom - Monitor.top) / 2 && Bounds.left <= Monitor.left =>
+                Candidate.left - Monitor.left == Width,
+            Right if Height >= (Monitor.bottom - Monitor.top) / 2 && Bounds.right >= Monitor.right =>
+                Monitor.right - Candidate.right == Width,
+            _ => false,
+        };
+        Outer
+    })
 }
 
 /// Originalzustand zurück und Explorers Leisten wieder zeigen.
@@ -472,10 +547,48 @@ fn set_logon_task(exe: Option<&str>) -> bool {
     ok
 }
 
-/// `--install`: exe nach %LOCALAPPDATA%\Programs\Lightbar kopieren, Autostart
-/// eintragen, starten. `--uninstall`: beenden, Autostart entfernen, Explorer
-/// wiederherstellen. `--restore`: nur Explorer wiederherstellen.
-/// Rückgabe `true` = Befehl erledigt, Programm soll nicht normal starten.
+unsafe fn HasRunEntry() -> bool {
+    let mut Length = 0;
+    RegGetValueW(HKEY_CURRENT_USER, w16(RUN_KEY).as_ptr(), w16(RUN_NAME).as_ptr(),
+        RRF_RT_REG_SZ, null_mut(), null_mut(), &mut Length) == 0 && Length > 2
+}
+
+unsafe fn RegisterStartup(Executable: &str) -> bool {
+    if set_logon_task(Some(Executable)) {
+        set_run(None);
+        true
+    } else {
+        set_run(Some(&format!("\"{Executable}\" {AUTOSTART_ARG}")))
+    }
+}
+
+unsafe fn StartMenuShortcuts(Install: Option<&Path>) {
+    use windows::core::{Interface, HSTRING};
+    use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    let Some(AppData) = std::env::var_os("APPDATA") else { return };
+    let Folder = PathBuf::from(AppData).join(r"Microsoft\Windows\Start Menu\Programs\Lightbar");
+    if let Some(Dir) = Install {
+        if std::fs::create_dir_all(&Folder).is_err() { return }
+        let _Com = crate::util::ComGuard::sta();
+        for (Label, Exe) in [("Lightbar", "lightbar.exe"), ("Lightbar Settings", "lightbar-settings.exe")] {
+            let Target = Dir.join(Exe);
+            if !Target.is_file() { continue }
+            let Ok(Link): windows::core::Result<IShellLinkW> = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) else { continue };
+            if Link.SetPath(&HSTRING::from(Target.as_os_str())).is_ok() {
+                if let Ok(File) = Link.cast::<IPersistFile>() {
+                    let _ = File.Save(&HSTRING::from(Folder.join(format!("{Label}.lnk")).as_os_str()), true);
+                }
+            }
+        }
+    } else {
+        for Label in ["Lightbar.lnk", "Lightbar Settings.lnk"] {
+            let _ = std::fs::remove_file(Folder.join(Label));
+        }
+        let _ = std::fs::remove_dir(Folder);
+    }
+}
+
 pub unsafe fn handle_args() -> bool {
     let arg = std::env::args().nth(1).unwrap_or_default();
     match arg.as_str() {
@@ -503,17 +616,42 @@ pub unsafe fn handle_args() -> bool {
                 }
             }
             let path = target.to_string_lossy().into_owned();
-            let run = set_run(Some(&format!("\"{path}\"")));
-            // Run-Schlüssel bleibt als Rückfallebene; doppelt gestartet beendet
-            // sich die zweite Instanz sofort (Mutex).
-            let task = set_logon_task(Some(&path));
-            crate::util::log(&format!("Installiert (Run-Eintrag: {run}, Aufgabe: {task}, im Paket-Container: {})", in_package()));
+            if HasRunEntry() && !startup_disabled() {
+                RegisterStartup(&path);
+            }
             set_run_named(LEGACY_RUN_NAME, None);
+            StartMenuShortcuts(Some(&dir));
+            crate::util::log("Lightbar installed");
             shell_open(&path, "", SW_SHOWNORMAL);
             true
         }
-        "--uninstall" => {
+        "--startup-on" => {
+            let mut Key = null_mut();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, w16(STARTUP_APPROVED_KEY).as_ptr(), 0, KEY_SET_VALUE, &mut Key) == 0 {
+                RegDeleteValueW(Key, w16(RUN_NAME).as_ptr());
+                RegCloseKey(Key);
+            }
+            if let Ok(Path) = std::env::current_exe() {
+                if !RegisterStartup(&Path.to_string_lossy()) { std::process::exit(1); }
+            }
+            true
+        }
+        "--startup-off" => {
+            set_logon_task(None);
+            set_run(None);
+            set_run_named(LEGACY_RUN_NAME, None);
+            true
+        }
+        "--quit" => {
+            QuitThisSession();
             close_running();
+            restore();
+            true
+        }
+        "--uninstall" => {
+            QuitThisSession();
+            close_running();
+            StartMenuShortcuts(None);
             set_run(None);
             set_logon_task(None);
             set_run_named(LEGACY_RUN_NAME, None);
@@ -525,12 +663,17 @@ pub unsafe fn handle_args() -> bool {
             true
         }
         "--restore" => {
+            QuitThisSession();
             close_running();
             restore();
             true
         }
         // Start über die Anmelde-Aufgabe: im Task-Manager abgeschaltet → nicht starten.
         AUTOSTART_ARG => {
+            if QuitRequested() {
+                crate::util::log("Automatic startup skipped after Quit");
+                return true;
+            }
             if startup_disabled() {
                 crate::util::log("Autostart im Task-Manager deaktiviert – Start über die Aufgabe übersprungen");
                 return true;

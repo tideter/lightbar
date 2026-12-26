@@ -94,7 +94,7 @@ fn main() {
         return;
     }
     if Dialog(
-        "Install Lightbar for your Windows account and start it when you sign in?",
+        "Install Lightbar for your Windows account?",
         0x124,
     ) != 6
     {

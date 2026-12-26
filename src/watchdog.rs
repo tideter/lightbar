@@ -226,7 +226,7 @@ pub unsafe fn run(pid: u32) {
             return;
         }
         // --install/--uninstall/--restore beenden Lightbar gerade bewusst.
-        if crate::shell::no_restart_requested() {
+        if crate::shell::no_restart_requested() || crate::shell::QuitRequested() {
             log(&format!("Wächter: {reason} – Beenden durch Installation/Wiederherstellung, kein Neustart"));
             return;
         }

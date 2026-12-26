@@ -37,6 +37,9 @@ const WM_CATALOG: u32 = WM_APP + 14;
 const WM_SHELL_CHANGE: u32 = WM_APP + 15;
 /// Element per Screenreader auslösen (wp = `Focus::code`).
 const WM_UIA_INVOKE: u32 = WM_APP + 16;
+const WM_WINDOWS_PINS: u32 = WM_APP + 17;
+static PIN_IMPORT_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PIN_IMPORT: std::sync::Mutex<Option<(bool, std::io::Result<Vec<String>>)>> = std::sync::Mutex::new(None);
 /// Wartet nach Änderungen in den Startmenü-Ordnern, bis die Installation fertig ist.
 const TIMER_APPS: usize = 6;
 /// Älter als das wird der Katalog beim Öffnen im Hintergrund geprüft.
@@ -592,9 +595,20 @@ fn load_recent() -> Vec<Entry> {
 }
 
 fn rebuild(st: &mut State) {
+    let Additional: Vec<_> = st.pins.iter().filter(|Id| !st.apps.iter().any(|App| App.id.eq_ignore_ascii_case(Id)))
+        .filter_map(|Id| {
+            let mut App = apps::FromPin(Id)?;
+            App.StartAlias = st.apps.iter().any(|Existing| !Existing.ExtraShortcut && Existing.lower == App.lower);
+            Some(App)
+        }).collect();
+    if !Additional.is_empty() {
+        st.apps.extend(Additional);
+        st.apps.sort_by(|First, Second| First.lower.cmp(&Second.lower));
+    }
     let mut rows = Vec::with_capacity(st.apps.len() + 30);
     let mut last = None;
     for (i, a) in st.apps.iter().enumerate() {
+        if a.StartAlias { continue }
         let c = a.name.chars().next().map(|c| c.to_uppercase().next().unwrap_or(c)).unwrap_or('#');
         let letter = if c.is_alphabetic() { c } else { '#' };
         if last != Some(letter) {
@@ -612,7 +626,7 @@ fn rebuild(st: &mut State) {
     st.all_rows = rows;
     st.exe_ids = None;
     st.app_keys.clear();
-    st.pin_idx = st.pins.iter().filter_map(|id| st.apps.iter().position(|a| &a.id == id)).collect();
+    st.pin_idx = st.pins.iter().filter_map(|id| st.apps.iter().position(|a| a.id.eq_ignore_ascii_case(id))).collect();
 }
 
 /// App-Kennung (AppsFolder-ID) zu einer exe – unter dieser ID führt Windows
@@ -715,6 +729,7 @@ fn search(st: &mut State) -> Vec<Row> {
     let q = st.query.trim().to_lowercase();
     let mut hits: Vec<Hit> = Vec::new();
     for (i, a) in st.apps.iter().enumerate() {
+        if a.StartAlias { continue }
         let (exe, id) = &st.app_keys[i];
         if let Some(s) = app_quality(&q, &a.lower, exe.as_deref(), id) {
             let e = Entry { title: a.name.clone(), kind: t!("App", "App"), sub: String::new(), target: Target::App(i), glyph: Glyph::App };
@@ -1194,8 +1209,54 @@ pub unsafe fn toggle(_search: bool) {
     }
 }
 
+pub fn ImportWindowsPins(Manual: bool) {
+    use std::sync::atomic::Ordering;
+    if !Manual && pins_path().is_some_and(|Path| Path.exists()) { return }
+    let Target = hwnd() as usize;
+    if Target == 0 || PIN_IMPORT_BUSY.swap(true, Ordering::AcqRel) { return }
+    std::thread::spawn(move || {
+        let Result = crate::windows_start_pins::Export();
+        *PIN_IMPORT.lock().unwrap() = Some((Manual, Result));
+        unsafe { PostMessageW(Target as HWND, WM_WINDOWS_PINS, 0, 0); }
+    });
+}
+
+unsafe fn FinishPinImport(Window: HWND) {
+    use std::sync::atomic::Ordering;
+    let Result = PIN_IMPORT.lock().unwrap().take();
+    PIN_IMPORT_BUSY.store(false, Ordering::Release);
+    let Some((Manual, Result)) = Result else { return };
+    let mut Pins = match Result {
+        Ok(Pins) => Pins,
+        Err(Error) => {
+            crate::util::log(&format!("Could not import Windows Start pins ({Error})"));
+            return;
+        }
+    };
+    if PINS_NO_SAVE.load(Ordering::Relaxed) || (!Manual && pins_path().is_some_and(|Path| Path.exists())) { return }
+    with(|State| {
+        if Manual && pins_path().is_some_and(|Path| Path.exists()) {
+            for Pin in &State.pins {
+                if !Pins.iter().any(|Existing| Existing.eq_ignore_ascii_case(Pin)) {
+                    Pins.push(Pin.clone());
+                }
+            }
+        }
+        State.pins = Pins;
+        save_pins(&State.pins);
+        rebuild(State);
+        if !State.query.is_empty() {
+            State.results = search(State);
+            State.sel = 0;
+        }
+        clamp_focus(State);
+    });
+    InvalidateRect(Window, null(), 0);
+}
+
 unsafe fn show() {
     let h = hwnd();
+    ImportWindowsPins(false);
     let bar = crate::bar::anchor();
     let dpi = GetDpiForWindow(bar);
     let recent = load_recent();
@@ -1280,7 +1341,7 @@ unsafe fn check_catalog(hwnd: HWND) -> bool {
         if std::mem::replace(&mut st.checking, true) {
             return None;
         }
-        Some(catalog_sig(st.apps.iter().map(|a| (a.name.as_str(), a.id.as_str()))))
+        Some(catalog_sig(st.apps.iter().filter(|App| !App.ExtraShortcut).map(|a| (a.name.as_str(), a.id.as_str()))))
     })
     .flatten() else {
         return false;
@@ -2428,6 +2489,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if (wp & 0xffff) as u32 == WA_INACTIVE {
                 hide();
             }
+            0
+        }
+        WM_WINDOWS_PINS => {
+            FinishPinImport(hwnd);
             0
         }
         WM_TOGGLE if crate::preferences::Get().UseWindowsStart => {

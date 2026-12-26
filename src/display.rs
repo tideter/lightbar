@@ -228,6 +228,11 @@ pub fn search_mode() -> u32 {
     (flags() >> SEARCH_SHIFT) & 3
 }
 
+#[allow(dead_code)]
+pub fn EndTaskEnabled() -> bool {
+    reg_dword_at(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarDeveloperSettings", "TaskbarEndTask") == Some(1)
+}
+
 fn reg_dword_at(key: &str, name: &str) -> Option<u32> {
     unsafe {
         let mut value = 0u32;

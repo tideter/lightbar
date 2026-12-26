@@ -23,6 +23,8 @@ pub struct App {
     pub lower: String,
     /// Parsing-Name im AppsFolder (AUMID bei Store-Apps, Pfad/Known-Folder bei Desktop-Apps).
     pub id: String,
+    pub ExtraShortcut: bool,
+    pub StartAlias: bool,
     item: IShellItem,
 }
 
@@ -32,7 +34,16 @@ pub fn enumerate() -> Vec<App> {
 
 unsafe fn enumerate_inner() -> windows::core::Result<Vec<App>> {
     let mut apps = Vec::new();
-    walk(|item, name, id| apps.push(App { lower: name.to_lowercase(), name, id, item }))?;
+    walk(|item, name, id| apps.push(App { lower: name.to_lowercase(), name, id, ExtraShortcut: false, StartAlias: false, item }))?;
+    let Known = apps.iter().map(|App| App.lower.clone()).collect();
+    for (Name, Id) in AdditionalShortcuts(Known) {
+        if let Some(mut App) = FromPin(&Id) {
+            App.lower = Name.to_lowercase();
+            App.name = Name;
+            App.ExtraShortcut = false;
+            apps.push(App);
+        }
+    }
     apps.sort_by(|a, b| a.lower.cmp(&b.lower));
     apps.dedup_by(|a, b| a.id == b.id);
     Ok(apps)
@@ -44,7 +55,42 @@ unsafe fn enumerate_inner() -> windows::core::Result<Vec<App>> {
 pub fn enumerate_ids() -> Vec<(String, String)> {
     let mut out = Vec::new();
     let _ = unsafe { walk(|_, name, id| out.push((name, id))) };
+    let Known = out.iter().map(|(Name, _)| Name.to_lowercase()).collect();
+    out.extend(unsafe { AdditionalShortcuts(Known) });
     out
+}
+
+unsafe fn AdditionalShortcuts(mut Known: std::collections::HashSet<String>) -> Vec<(String, String)> {
+    use std::path::PathBuf;
+    use windows::Win32::Foundation::HANDLE;
+    let mut Directories = Vec::new();
+    for Folder in [FOLDERID_Programs, FOLDERID_CommonPrograms] {
+        if let Ok(Path) = SHGetKnownFolderPath(&Folder, KF_FLAG_DONT_VERIFY, HANDLE::default()) {
+            let Directory = Path.to_string().ok();
+            CoTaskMemFree(Some(Path.0.cast()));
+            if let Some(Directory) = Directory { Directories.push(PathBuf::from(Directory)); }
+        }
+    }
+    let mut Output = Vec::new();
+    let mut Remaining = 2048usize;
+    while let Some(Directory) = Directories.pop() {
+        let Ok(Entries) = std::fs::read_dir(Directory) else { continue };
+        for Entry in Entries.flatten() {
+            if Remaining == 0 { return Output }
+            Remaining -= 1;
+            let Ok(Kind) = Entry.file_type() else { continue };
+            let Path = Entry.path();
+            if Kind.is_dir() {
+                Directories.push(Path);
+            } else if Kind.is_file() && Path.extension().is_some_and(|Ext| Ext.eq_ignore_ascii_case("lnk")) {
+                let Some(Name) = Path.file_stem().and_then(|Name| Name.to_str()) else { continue };
+                if Known.insert(Name.to_lowercase()) {
+                    Output.push((Name.into(), Path.to_string_lossy().into_owned()));
+                }
+            }
+        }
+    }
+    Output
 }
 
 /// Suchbarer Kern einer App-Kennung, klein geschrieben: bei Store-Apps der
@@ -98,7 +144,24 @@ unsafe fn display(item: &IShellItem, kind: SIGDN) -> Option<String> {
     s.filter(|s| !s.is_empty())
 }
 
+pub fn FromPin(Id: &str) -> Option<App> {
+    let Path = std::path::Path::new(Id);
+    let Link = Path.is_absolute() && Path.extension().is_some_and(|Ext| Ext.eq_ignore_ascii_case("lnk"));
+    if Link && !Path.is_file() { return None }
+    let Parsing = if Link { Id.to_owned() } else { format!("shell:AppsFolder\\{Id}") };
+    unsafe {
+        let Item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(Parsing), None::<&IBindCtx>).ok()?;
+        let Name = display(&Item, SIGDN_NORMALDISPLAY)?;
+        Some(App { lower: Name.to_lowercase(), name: Name, id: Id.to_owned(), ExtraShortcut: true, StartAlias: false, item: Item })
+    }
+}
+
 pub fn launch(id: &str) {
+    let Path = std::path::Path::new(id);
+    if Path.is_absolute() && Path.extension().is_some_and(|Ext| Ext.eq_ignore_ascii_case("lnk")) {
+        unsafe { shell_open(id, "", SW_SHOWNORMAL) }
+        return;
+    }
     unsafe { shell_open("explorer.exe", &format!("shell:AppsFolder\\{id}"), SW_SHOWNORMAL) }
 }
 

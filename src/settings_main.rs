@@ -48,6 +48,7 @@ const BROWSE: usize = 400;
 const IMPORT: usize = 501;
 const EXPORT: usize = 502;
 const RESET_PAGE: usize = 503;
+const LIGHTBAR_ACTIONS: usize = 504;
 const ROW_HEIGHT: i32 = 34;
 const CLASS: &str = "LightbarSettingsWindow";
 
@@ -65,7 +66,7 @@ struct View {
     Category: usize,
     Nav: Vec<HWND>,
     Rows: Vec<Row>,
-    Actions: [HWND; 3],
+    Actions: [HWND; 4],
     Font: HFONT,
     Heading: HFONT,
     Brush: HBRUSH,
@@ -227,6 +228,7 @@ unsafe fn Layout(View: &mut View) {
     Place(View.Actions[0], Left, Bottom, P(70), P(28));
     Place(View.Actions[1], Left + P(77), Bottom, P(70), P(28));
     Place(View.Actions[2], Right - P(112), Bottom, P(112), P(28));
+    Place(View.Actions[3], Left + P(154), Bottom, P(95), P(28));
     let PreviewY = P(84 + View.Rows.len() as i32 * ROW_HEIGHT);
     View.Preview = RECT {
         left: Left,
@@ -384,6 +386,45 @@ unsafe fn Dialog(Window: HWND, Export: bool, Icon: bool) -> Option<PathBuf> {
     })
 }
 
+unsafe fn LightbarActions(Window: HWND) {
+    let Bar = FindWindowW(w16("Shell_TrayWnd").as_ptr(), w16("Rust Taskbar").as_ptr());
+    let Menu = CreatePopupMenu();
+    if Menu.is_null() { return }
+    let Actions = [
+        (1, "Start Lightbar"),
+        (2, "Quit Lightbar"),
+        (3, "Enable sign-in startup"),
+        (4, "Disable sign-in startup"),
+        (5, "Import Windows taskbar pins"),
+        (6, "Import Windows Start pins"),
+    ];
+    for (Id, Label) in Actions {
+        let Disabled = if Bar.is_null() && matches!(Id, 2 | 5 | 6) { MF_GRAYED } else { 0 };
+        AppendMenuW(Menu, MF_STRING | Disabled, Id, w16(Label).as_ptr());
+    }
+    let mut Position = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut Position);
+    let Command = TrackPopupMenu(Menu, TPM_RETURNCMD | TPM_BOTTOMALIGN, Position.x, Position.y, 0, Window, null());
+    DestroyMenu(Menu);
+    if matches!(Command, 2 | 5 | 6) && !Bar.is_null() {
+        let Action = match Command { 2 => 3, 5 => 1, _ => 2 };
+        PostMessageW(Bar, WM_APP + 63, Action, 0);
+    }
+    if matches!(Command, 1 | 3 | 4) {
+        if let Ok(Path) = std::env::current_exe() {
+            let mut Process = std::process::Command::new(Path.with_file_name("lightbar.exe"));
+            match Command {
+                3 => { Process.arg("--startup-on"); }
+                4 => { Process.arg("--startup-off"); }
+                _ => {}
+            }
+            if let Err(Error) = Process.spawn() {
+                With(|View| Status(View, format!("Could not open Lightbar. {Error}")));
+            }
+        }
+    }
+}
+
 unsafe fn HandleCommand(Window: HWND, Id: usize, Code: usize) {
     if Code == EN_CHANGE as usize && (FIELD..FIELD + FIELDS.len()).contains(&Id) {
         With(|View| {
@@ -412,6 +453,10 @@ unsafe fn HandleCommand(Window: HWND, Id: usize, Code: usize) {
                 Rebuild(View);
             }
         });
+        return;
+    }
+    if Id == LIGHTBAR_ACTIONS {
+        LightbarActions(Window);
         return;
     }
     if matches!(Id, IMPORT | EXPORT) {
@@ -1005,7 +1050,7 @@ fn main() {
             Category: 0,
             Nav: Vec::new(),
             Rows: Vec::new(),
-            Actions: [null_mut(); 3],
+            Actions: [null_mut(); 4],
             Font: make_font(Dpi, 13, FW_NORMAL),
             Heading: make_font(Dpi, 22, FW_SEMIBOLD),
             Brush: CreateSolidBrush(SURFACE),
@@ -1025,6 +1070,7 @@ fn main() {
             Button(&View, "Import", IMPORT),
             Button(&View, "Export", EXPORT),
             Button(&View, "Reset category", RESET_PAGE),
+            Button(&View, "Lightbar actions", LIGHTBAR_ACTIONS),
         ];
         Rebuild(&mut View);
         VIEW.with(|Slot| *Slot.borrow_mut() = Some(View));

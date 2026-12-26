@@ -23,7 +23,6 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::anim;
 use crate::menus::{self, Item};
 use crate::settings::BarSize;
 use crate::status::{self, Status};
@@ -88,6 +87,15 @@ const NET_DEBOUNCE_MS: u32 = 400;
 const TIMER_AUDIO: usize = 15;
 const TIMER_START_ICON: usize = 16;
 const TIMER_FOREGROUND_LOCATION: usize = 17;
+const TIMER_NATIVE_START: usize = 18;
+const WM_EXPLORER_SHOWN: u32 = WM_APP + 62;
+const WM_SETTINGS_ACTION: u32 = WM_APP + 63;
+pub const WM_NATIVE_START_KEY: u32 = WM_APP + 64;
+static NATIVE_START: AtomicBool = AtomicBool::new(false);
+
+pub fn NativeStartEnabled() -> bool {
+    NATIVE_START.load(Ordering::Relaxed)
+}
 const AUDIO_DEBOUNCE_MS: u32 = 300;
 
 /// Energieeinstellung "Bildschirm an/aus" (GUID_CONSOLE_DISPLAY_STATE).
@@ -1207,10 +1215,14 @@ pub(crate) unsafe fn is_task_window(h: HWND) -> bool {
         return false;
     }
     let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
-    if ex & WS_EX_APPWINDOW == 0
-        && (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) != 0 || !GetWindow(h, GW_OWNER).is_null())
-    {
-        return false;
+    if ex & WS_EX_APPWINDOW == 0 {
+        if ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) != 0 { return false }
+        let Owner = GetAncestor(h, GA_ROOTOWNER);
+        if !Owner.is_null() && Owner != h && IsWindowVisible(Owner) != 0
+            && GetWindowLongW(Owner, GWL_EXSTYLE) as u32 & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) == 0
+        {
+            return false;
+        }
     }
     // Fenster anderer virtueller Desktops und angehaltene UWP-Apps sind "cloaked".
     let mut cloaked: u32 = 0;
@@ -1324,6 +1336,51 @@ fn window_key(h: HWND, i: &WinInfo) -> String {
 /// Icon einer Gruppe in exakt `size` Pixeln. Rückgabe: (Icon, gehört uns).
 /// Reihenfolge: App-Katalog (AUMID, auch Store-Apps) → exe-Ressource → Fenster-Icon.
 /// UWP-Fenster gehören dem Frame-Host, dessen exe-Icon wäre falsch.
+struct HoverIcon {
+    Bar: HWND,
+    Slot: String,
+    Icon: HICON,
+    Size: i32,
+}
+impl Drop for HoverIcon {
+    fn drop(&mut self) {
+        unsafe { DestroyIcon(self.Icon); }
+    }
+}
+
+thread_local! {
+    static HOVER_ICON: RefCell<Option<HoverIcon>> = const { RefCell::new(None) };
+}
+
+fn AppIconBounds(Rect: &RECT, Dpi: u32, Limit: i32) -> (i32, i32) {
+    let Across = (Rect.right - Rect.left).min(Rect.bottom - Rect.top);
+    (Limit.min(Across - px(Dpi, 8)), Across - px(Dpi, 4))
+}
+
+unsafe fn LoadHoverIcon(Bar: HWND, Target: Hit) {
+    HOVER_ICON.with(|Slot| Slot.borrow_mut().take());
+    let Config = crate::preferences::Get();
+    if Config.Magnification == 0 || Config.GamingMode { return }
+    let Hit::Task(Index) = Target else { return };
+    let Some(Group) = with(|State| State.groups.get(Index).cloned()).flatten() else { return };
+    let Some(Rect) = rect_of(Bar, Hit::Task(Index)) else { return };
+    let Dpi = bar_dpi(Bar);
+    let Icon = Geometry::From(&Config).Metrics(bar_size()).icon;
+    let (Normal, Limit) = AppIconBounds(&Rect, Dpi, px(Dpi, Icon));
+    let Size = ((Normal * (100 + Config.Magnification) + 50) / 100).min(Limit);
+    if Size <= Normal || Size < 8 { return }
+    let (Icon, Owned) = group_icon(&Group.slot, &Group.key, Group.exe.as_deref(), Group.windows.first().copied(), Size);
+    let Icon = if Owned { Icon } else { CopyIcon(Icon) };
+    if Icon.is_null() { return }
+    if with(|State| State.hover_hwnd == Bar && State.hover == Hit::Task(Index)
+        && State.groups.get(Index).is_some_and(|Current| Current.slot == Group.slot)).unwrap_or(false)
+    {
+        HOVER_ICON.with(|Slot| *Slot.borrow_mut() = Some(HoverIcon { Bar, Slot: Group.slot, Icon, Size }));
+    } else {
+        DestroyIcon(Icon);
+    }
+}
+
 unsafe fn group_icon(slot: &str, key: &str, exe: Option<&str>, sample: Option<HWND>, size: i32) -> (HICON, bool) {
     if let Some(File) = crate::windows_pins::Find(slot).and_then(|Shortcut| crate::windows_pins::File(&Shortcut)) {
         let Icon = crate::apps::shell_hicon(&File.to_string_lossy(), size);
@@ -1829,10 +1886,6 @@ unsafe fn group_name(g: &Group) -> String {
 
 unsafe fn task_menu(hwnd: HWND, g: Group) {
     let name = group_name(&g);
-    let title = match g.windows.as_slice() {
-        [h] => window_title(*h),
-        _ => String::new(),
-    };
     let pin = pin_of(&g);
     let pinned = pin.is_some();
     // Sprungliste wie bei Windows: Angeheftet, Kategorien der App (Zuletzt
@@ -1843,24 +1896,16 @@ unsafe fn task_menu(hwnd: HWND, g: Group) {
     let labels: Vec<String> = actions.iter().map(|(_, l)| l.clone()).collect();
     let mut items = Vec::new();
     push_sections(&mut items, &sections, &labels);
-    if !title.is_empty() && title != name {
-        items.push(Item::Label(&title));
-        items.push(Item::Sep);
-    }
     items.push(Item::Cmd(1, &name));
     if !g.key.starts_with("hwnd:") {
         items.push(Item::Cmd(2, if pinned { t!("Von Taskleiste lösen", "Unpin from taskbar") } else { t!("An Taskleiste anheften", "Pin to taskbar") }));
     }
-    match g.windows.len() {
-        0 => {}
-        1 => {
-            items.push(Item::Sep);
-            items.push(Item::Cmd(3, t!("Fenster schließen", "Close window")));
+    if !g.windows.is_empty() {
+        if crate::display::EndTaskEnabled() {
+            items.push(Item::Cmd(4, t!("Task beenden", "End task")));
         }
-        _ => {
-            items.push(Item::Sep);
-            items.push(Item::Cmd(3, t!("Alle Fenster schließen", "Close all windows")));
-        }
+        items.push(Item::Cmd(3, if g.windows.len() == 1 { t!("Fenster schließen", "Close window") }
+            else { t!("Alle Fenster schließen", "Close all windows") }));
     }
     match menus::popup(hwnd, &items) {
         1 => launch(&g),
@@ -1876,6 +1921,13 @@ unsafe fn task_menu(hwnd: HWND, g: Group) {
         3 => {
             for &w in &g.windows {
                 PostMessageW(w, WM_CLOSE, 0, 0);
+            }
+        }
+        4 => {
+            #[link(name = "user32")]
+            extern "system" { fn EndTask(Window: HWND, Shutdown: BOOL, Force: BOOL) -> BOOL; }
+            for &Window in &g.windows {
+                if IsWindow(Window) != 0 { EndTask(Window, 0, 1); }
             }
         }
         _ => {}
@@ -1916,6 +1968,23 @@ unsafe fn set_language(l: crate::i18n::LangSetting) {
 const MONITOR_IDS: usize = 50;
 
 unsafe fn bar_menu(hwnd: HWND) {
+    if GetKeyState(VK_SHIFT as i32) < 0 {
+        advanced_bar_menu(hwnd);
+        return;
+    }
+    let Items = [
+        Item::Cmd(1, t!("Task-Manager", "Task Manager")),
+        Item::Sep,
+        Item::Cmd(2, t!("Taskleisteneinstellungen", "Taskbar settings")),
+    ];
+    match menus::popup(hwnd, &Items) {
+        1 => shell_open("taskmgr.exe", "", SW_SHOWNORMAL),
+        2 => OpenSettings(),
+        _ => {}
+    }
+}
+
+unsafe fn advanced_bar_menu(hwnd: HWND) {
     manual_edits();
     use crate::i18n::LangSetting;
     use crate::settings::{GlowStyle, StartLogo};
@@ -1939,6 +2008,7 @@ unsafe fn bar_menu(hwnd: HWND) {
             Item::Cmd(1, t!("Task-Manager", "Task Manager")),
             Item::Cmd(31, t!("Lightbar-Einstellungen", "Lightbar settings")),
             Item::Cmd(32, t!("Windows-Anheftungen importieren", "Import Windows taskbar pins")),
+            Item::Cmd(33, t!("Windows-Start-Anheftungen importieren", "Import Windows Start pins")),
             Item::Cmd(2, t!("Windows-Taskleisteneinstellungen", "Windows taskbar settings")),
             Item::Sep,
             Item::Sub(
@@ -1988,6 +2058,7 @@ unsafe fn bar_menu(hwnd: HWND) {
         2 => shell_open("ms-settings:taskbar", "", SW_SHOWNORMAL),
         31 => OpenSettings(),
         32 => ImportWindowsPins(false),
+        33 => crate::start::ImportWindowsPins(true),
         10 => crate::glow::set_style(GlowStyle::Aurora),
         11 => crate::glow::set_style(GlowStyle::Accent),
         12 => crate::glow::set_style(GlowStyle::Neon),
@@ -2039,6 +2110,7 @@ unsafe fn bar_menu(hwnd: HWND) {
         27 => set_language(LangSetting::En),
         3 => {
             crate::util::log("Beenden über das Menü");
+            crate::shell::QuitThisSession();
             DestroyWindow(hwnd);
             return;
         }
@@ -2362,6 +2434,10 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
     }
     // Ein-/Ausblenden passiert ständig (Menüs, Tooltips, Konsolen): nur
     // weiterreichen, wenn es ein Leisten-Fenster ist oder wird.
+    if event == EVENT_OBJECT_SHOW && crate::shell::OwnsExplorerBar(h) {
+        PostMessageW(self::hwnd(), WM_EXPLORER_SHOWN, 0, 0);
+        return;
+    }
     if event == EVENT_OBJECT_SHOW && !is_task_window(h) {
         return;
     }
@@ -2985,7 +3061,6 @@ struct Anim {
     /// Breite des Laufend-Strichs (Pixel) je Gruppe.
     ind: HashMap<String, f32>,
     /// Einblenden neuer Buttons 0..1.
-    appear: HashMap<String, f32>,
     /// Aktuelle linke Kante (Pixel) je Gruppe – Buttons rutschen weich nach.
     x: HashMap<String, f32>,
     /// Zuletzt gedrückter Button (Feder-Effekt).
@@ -3166,7 +3241,6 @@ unsafe fn step_anim(hwnd: HWND) -> (bool, Vec<usize>) {
                 px(d, 6) as f32
             };
             approach(s.anim.ind.entry(id.clone()).or_insert(0.0), ind, Speed, 0.3, &mut moving);
-            approach(s.anim.appear.entry(id.clone()).or_insert(0.0), 1.0, if Gaming { 1.0 } else { 0.16 }, 0.01, &mut moving);
             if !s.anim.x.contains_key(&id) && had_buttons {
                 new_buttons.push(along(vertical, bar_origin.x, bar_origin.y) + mid(vertical, r));
             }
@@ -3177,7 +3251,6 @@ unsafe fn step_anim(hwnd: HWND) -> (bool, Vec<usize>) {
             live.push(id);
         }
         s.anim.ind.retain(|k, _| live.contains(k));
-        s.anim.appear.retain(|k, _| live.contains(k));
         s.anim.x.retain(|k, _| live.contains(k));
         if let Some((_, t0)) = &s.anim.press {
             if t0.elapsed().as_secs_f32() < PRESS_S {
@@ -3656,6 +3729,8 @@ unsafe fn ApplyPreferences() {
         return;
     }
     let Current = crate::preferences::Get();
+    NATIVE_START.store(Current.UseWindowsStart, Ordering::Relaxed);
+    HOVER_ICON.with(|Slot| Slot.borrow_mut().take());
     if Previous.NormalIcon != Current.NormalIcon || Previous.HoverIcon != Current.HoverIcon || Previous.PressedIcon != Current.PressedIcon {
         crate::start_icon::Clear();
     }
@@ -3676,7 +3751,9 @@ unsafe fn ApplyPreferences() {
 
 pub(crate) unsafe fn StartClick() {
     if crate::preferences::Get().UseWindowsStart {
+        crate::shell::ensure_hidden();
         send_keys(&[(VK_LWIN, false), (VK_LWIN, true)]);
+        SetTimer(hwnd(), TIMER_NATIVE_START, 130, None);
     } else {
         crate::start::toggle(false);
     }
@@ -3807,6 +3884,12 @@ fn thickness(dpi: u32) -> i32 {
 
 /// Liegt die Leiste schon an ihrer Kante, über die ganze Breite bzw. Höhe und
 /// in der richtigen Dicke?
+pub unsafe fn FinishTakeover() {
+    for Bar in all_bars() {
+        if !Bar.is_null() && !docked_correctly(Bar) { set_pos(Bar); }
+    }
+}
+
 unsafe fn docked_correctly(hwnd: HWND) -> bool {
     use crate::display::Edge;
     let t = thickness(bar_dpi(hwnd));
@@ -3830,6 +3913,15 @@ unsafe fn docked_correctly(hwnd: HWND) -> bool {
 /// Leiste an die eingestellte Kante ihres Monitors legen und dort Platz
 /// reservieren (AppBar), dann den Arbeitsbereich absichern.
 unsafe fn dock(hwnd: HWND, dpi: u32) {
+    thread_local! { static DOCKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+    DOCKING.with(|Docking| {
+        if Docking.replace(true) { return }
+        DockInner(hwnd, dpi);
+        Docking.set(false);
+    });
+}
+
+unsafe fn DockInner(hwnd: HWND, dpi: u32) {
     use crate::display::Edge;
     let edge = crate::display::edge();
     let t = thickness(dpi);
@@ -3851,7 +3943,10 @@ unsafe fn dock(hwnd: HWND, dpi: u32) {
     abd.rc = edge_rect(m, edge, t);
     // Explorer schiebt uns ggf. vor andere AppBars an dieser Kante; danach
     // wieder auf unsere Dicke bringen.
+    let Physical = abd.rc;
     SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+    let Inset = crate::shell::ExplorerInset(m, edge, abd.rc);
+    if Inset { abd.rc = Physical; }
     match edge {
         Edge::Bottom => abd.rc.top = abd.rc.bottom - t,
         Edge::Top => abd.rc.bottom = abd.rc.top + t,
@@ -3859,7 +3954,7 @@ unsafe fn dock(hwnd: HWND, dpi: u32) {
         Edge::Right => abd.rc.left = abd.rc.right - t,
     }
     SHAppBarMessage(ABM_SETPOS, &mut abd);
-    let r = abd.rc;
+    let r = if Inset && crate::shell::ExplorerInset(m, edge, abd.rc) { Physical } else { abd.rc };
     MoveWindow(hwnd, r.left, r.top, r.right - r.left, r.bottom - r.top, 1);
     ApplySurface(hwnd, r.right - r.left, r.bottom - r.top, t);
     ResumeBar(hwnd);
@@ -4830,7 +4925,6 @@ fn secondary_signature() -> u64 {
             s.attention_of(&g.windows).map(attention_pulsing).hash(&mut h);
             let id = format!("g:{}", g.key);
             s.anim.ind.get(&id).map(|v| v.round() as i32).hash(&mut h);
-            s.anim.appear.get(&id).map(|v| (v * 64.0) as i32).hash(&mut h);
         }
         s.anim.press.as_ref().map(|(id, t0)| (id.clone(), (t0.elapsed().as_secs_f32() * 60.0) as i32)).hash(&mut h);
         s.drag.as_ref().filter(|d| d.active).map(|d| (d.slot.clone(), d.pos)).hash(&mut h);
@@ -4936,6 +5030,7 @@ unsafe fn paint_clock_only(hwnd: HWND, c: RECT) {
 
 /// Was ein Bild von einem App-Button braucht.
 struct PaintGroup {
+    slot: String,
     id: String,
     windows: Vec<HWND>,
     icon: HICON,
@@ -4943,7 +5038,6 @@ struct PaintGroup {
     attention: Option<f32>,
     /// Animationswerte: Position, Einblenden, Laufend-Strich.
     x: Option<f32>,
-    appear: f32,
     ind: f32,
 }
 
@@ -5024,8 +5118,8 @@ unsafe fn paint(hwnd: HWND) {
             .map(|g| {
                 let id = format!("g:{}", g.key);
                 PaintGroup {
+                    slot: g.slot.clone(),
                     x: s.anim.x.get(&id).copied(),
-                    appear: s.anim.appear.get(&id).copied().unwrap_or(0.0),
                     ind: s.anim.ind.get(&id).copied().unwrap_or(0.0),
                     windows: g.windows.clone(),
                     icon: g.icon,
@@ -5105,7 +5199,7 @@ unsafe fn paint(hwnd: HWND) {
 
         let fg = GetForegroundWindow();
         let is = px(dpi, m.icon);
-        for (i, PaintGroup { id, windows, icon, attention, x: anim_x, appear: anim_appear, ind: anim_ind }) in groups.iter().enumerate() {
+        for (i, PaintGroup { slot, id, windows, icon, attention, x: anim_x, ind: anim_ind, .. }) in groups.iter().enumerate() {
             let Some(base) = l.tasks.get(i) else { continue };
             // Weich nachrutschende Position (entlang der Leiste).
             let rel = lead(vertical, base) - lead(vertical, &l.start);
@@ -5125,19 +5219,15 @@ unsafe fn paint(hwnd: HWND) {
             } else {
                 hover_bg(dc, &r, hv(id));
             }
-            // Einblenden (wächst aus 55 %) und Feder beim Klick.
-            let appear = anim::ease_out(*anim_appear);
-            let press = PressScale(&press_anim, id);
-            // Große Symbole in schmal gewordenen Buttons (viele Apps) nicht überstehen lassen.
-            let is = is.min((r.right - r.left).min(r.bottom - r.top) - px(dpi, 8));
-            let Magnify = if Config.GamingMode { 1.0 } else { 1.0 + hv(id) * Config.Magnification as f32 / 100.0 };
-            let MaxSize = (r.right - r.left).min(r.bottom - r.top - px(dpi, 4));
-            let SizeScale = if Config.GamingMode { 1.0 } else { (0.55 + 0.45 * appear) * press };
-            let size = (is as f32 * SizeScale * Magnify).round().min(MaxSize as f32) as i32;
+            let (Size, _) = AppIconBounds(&r, dpi, is);
+            let (Icon, size) = HOVER_ICON.with(|Hover| {
+                Hover.borrow().as_ref().filter(|Hover| Hover.Bar == hwnd && Hover.Slot == *slot)
+                    .map_or((*icon, Size), |Hover| (Hover.Icon, Hover.Size))
+            });
             if size > 2 {
                 let cx = (r.left + r.right) / 2;
                 let cy = (r.top + r.bottom) / 2 - px(dpi, 2);
-                DrawIconEx(dc, cx - size / 2, cy - size / 2, *icon, size, size, 0, null_mut(), DI_NORMAL);
+                DrawIconEx(dc, cx - size / 2, cy - size / 2, Icon, size, size, 0, null_mut(), DI_NORMAL);
                 // Was die App über ITaskbarList3 meldet: Zähler-Symbol unten
                 // rechts am Icon, Fortschritt als Balken darunter.
                 let (overlay, progress) = crate::taskband::badge(windows);
@@ -5632,6 +5722,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             0
         }
+        WM_SETTINGS_ACTION => {
+            match wp {
+                1 => ImportWindowsPins(false),
+                2 => crate::start::ImportWindowsPins(true),
+                3 => { PostMessageW(self::hwnd(), WM_CLOSE, 0, 0); }
+                _ => {}
+            }
+            0
+        }
+        WM_NATIVE_START_KEY => {
+            crate::shell::ensure_hidden();
+            SetTimer(self::hwnd(), TIMER_NATIVE_START, 130, None);
+            0
+        }
+        WM_EXPLORER_SHOWN => {
+            SetTimer(self::hwnd(), TIMER_NATIVE_START, 35, None);
+            0
+        }
+        WM_TIMER if wp == TIMER_NATIVE_START => {
+            KillTimer(hwnd, TIMER_NATIVE_START);
+            crate::shell::ensure_hidden();
+            FinishTakeover();
+            0
+        }
         WM_TIMER if wp == TIMER_REHIDE => {
             KillTimer(hwnd, TIMER_REHIDE);
             crate::shell::ensure_hidden();
@@ -5658,6 +5772,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 COUNT.store(0, Ordering::Relaxed);
             }
             if COUNT.fetch_add(1, Ordering::Relaxed) < 10 {
+                FinishTakeover();
                 for b in all_bars() {
                     ensure_work_area(b);
                 }
@@ -5817,6 +5932,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 EVENT_SYSTEM_FOREGROUND => {
                     WatchForegroundLocation();
+                    let Foreground = GetForegroundWindow();
+                    if !Foreground.is_null() && !is_known(Foreground) && is_task_window(Foreground) {
+                        schedule_refresh();
+                    }
                     SetTimer(hwnd, TIMER_FOREGROUND_LOCATION, 160, None);
                     update_kbd(hwnd, false);
                     update_fullscreen(hwnd);
@@ -5872,6 +5991,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 TrackMouseEvent(&mut tme);
             }
             if changed {
+                LoadHoverIcon(hwnd, h);
                 kick(hwnd);
                 sync_glow(hwnd);
                 if let (Hit::Tray(i), Some(r)) = (h, rect_of(hwnd, h)) {
@@ -5897,6 +6017,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_MOUSELEAVE => {
+            HOVER_ICON.with(|Slot| {
+                let mut Slot = Slot.borrow_mut();
+                if Slot.as_ref().is_some_and(|Icon| Icon.Bar == hwnd) { Slot.take(); }
+            });
             // Automatisch ausblenden: Ab jetzt läuft die Verzögerung.
             autohide_left(hwnd);
             KillTimer(hwnd, TIMER_TIP);
@@ -6136,11 +6260,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         // Abmelden/Herunterfahren: Explorers Originalzustand (kein "automatisch
         // ausblenden") zurück. Der überlebt sonst den Neustart – und startet
         // Lightbar danach nicht, wäre die Windows-Leiste versteckt.
-        // Restart Manager (Installer, Windows Update) schließt nur diese App
-        // (ENDSESSION_CLOSEAPP): regulär beenden – Wiederherstellen, Tray-Symbole
-        // an Explorer, Exit-Code 0 (der Wächter startet dann nicht neu). Der
-        // Restart Manager startet Lightbar danach selbst wieder
-        // (RegisterApplicationRestart in `main`).
         WM_ENDSESSION if hwnd == self::hwnd() && wp != 0 && (lp as u32 & ENDSESSION_CLOSEAPP) != 0 => {
             crate::util::log("Restart Manager schließt Lightbar – reguläres Ende");
             DestroyWindow(hwnd);
@@ -6154,6 +6273,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         // Von außen geschlossen (z. B. --install, Installer, Restart Manager):
         // festhalten, damit sich ein unerwartetes Ende nachvollziehen lässt.
         WM_CLOSE if hwnd == self::hwnd() => {
+            crate::shell::QuitThisSession();
             crate::util::log("WM_CLOSE von außen erhalten");
             DestroyWindow(hwnd);
             0
@@ -6227,6 +6347,7 @@ pub unsafe fn create(inst: HINSTANCE) -> HWND {
         return hwnd;
     }
     BAR_HWND.store(hwnd, Ordering::Relaxed);
+    NATIVE_START.store(crate::preferences::Get().UseWindowsStart, Ordering::Relaxed);
     let shell_msg = RegisterWindowMessageW(w16("SHELLHOOK").as_ptr());
     let (pins, pin_exe) = load_pins();
     STATE.with(|s| {

@@ -149,6 +149,10 @@ unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     }
                 } else {
                     WIN_DOWN.store(false, Ordering::Relaxed);
+                    if bar::NativeStartEnabled() && !COMBO.load(Ordering::Relaxed) {
+                        PostMessageW(bar::hwnd(), bar::WM_NATIVE_START_KEY, 0, 0);
+                        return CallNextHookEx(null_mut(), code, wp, lp);
+                    }
                     // Nur maskieren, wenn Windows sonst sein Startmenü öffnen
                     // würde. Bei durchgelassenen Kombis (Win+V, Win+.) würde der
                     // zusätzliche Tastendruck deren Fenster gleich wieder schließen.
