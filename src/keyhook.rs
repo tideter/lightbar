@@ -118,6 +118,9 @@ unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         let injected = k.flags & LLKHF_INJECTED != 0;
         let down = wp as u32 == WM_KEYDOWN || wp as u32 == WM_SYSKEYDOWN;
         let vk = k.vkCode as u16;
+        if crate::switcher::Key(vk, down, k.flags & LLKHF_ALTDOWN != 0) {
+            return 1;
+        }
         // Layout womöglich umgeschaltet: Die Leiste sieht gleich nach (statt
         // ständig nachzufragen). Nur bei den wenigen betroffenen Tasten wird
         // der Zustand der anderen abgefragt.

@@ -1239,8 +1239,7 @@ unsafe fn show() {
     let gap = px(dpi, 12);
     let (room_w, room_h) = room_near(br, gap);
     let (w, hh) = (px(dpi, W).min(room_w), px(dpi, H).min(room_h));
-    let along = if crate::display::edge().vertical() || crate::display::align_left() { Along::Start } else { Along::Center };
-    let (x, y) = place_near(br, w, hh, gap, along);
+    let (x, y) = place_near(br, w, hh, gap, Along::Start);
     crate::anim::pop_in(h, x, y, w, hh, crate::display::pop_offset(px(dpi, 18)));
     force_foreground(h);
     InvalidateRect(h, null(), 0);
@@ -2428,6 +2427,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_ACTIVATE => {
             if (wp & 0xffff) as u32 == WA_INACTIVE {
                 hide();
+            }
+            0
+        }
+        WM_TOGGLE if crate::preferences::Get().UseWindowsStart => {
+            if wp == 0 {
+                crate::bar::StartClick();
+            } else {
+                crate::util::shell_open("ms-search:", "", SW_SHOWNORMAL);
             }
             0
         }

@@ -1,6 +1,6 @@
 [package]
 name = "lightbar"
-version = "0.2.19"
+version = "0.3.0"
 edition = "2021"
 description = "Lightweight Windows 11 taskbar and Start menu replacement in Rust (Win32 + GDI)"
 license = "MIT"
@@ -8,6 +8,9 @@ repository = "https://github.com/SauerExe/lightbar"
 
 [dependencies]
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png", "gif", "ico", "webp", "jpeg"] }
+resvg = { version = "0.47", default-features = false }
 # Für das #[implement]-Makro (COM-Objekte, hier: UI-Automation-Provider).
 windows-core = "0.58"
 
@@ -44,6 +47,8 @@ features = [
     "Win32_System_WindowsProgramming",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Controls",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
@@ -74,6 +79,14 @@ features = [
     "Win32_System_SystemInformation",
     "Win32_System_Variant",
 ]
+
+[[bin]]
+name = "lightbar"
+path = "src/main.rs"
+
+[[bin]]
+name = "lightbar-settings"
+path = "src/settings_main.rs"
 
 [profile.release]
 opt-level = 3

@@ -1,7 +1,35 @@
 # Lightbar
 
-A lightweight replacement for the Windows 11 taskbar and Start menu, written in Rust.
-Plain Win32 + GDI, no UI framework, a single ~650 KB executable using about 7 MB of RAM.
+Lightbar is a native Rust, Win32 and GDI taskbar and Start menu replacement for Windows 11. This fork builds on SauerExe's MIT-licensed Lightbar.
+
+## Run the fork
+
+- **Portable**. Extract the Windows x64 ZIP and run lightbar.exe. Keep lightbar-settings.exe beside it.
+- **Install**. Run the optional setup executable or Install-Lightbar.cmd from the ZIP. Both use the built-in per-user installation and sign-in startup. To remove startup and restore Explorer, run lightbar.exe --uninstall.
+- **Customize**. Right-click Lightbar and choose **Lightbar settings**, or open lightbar-settings.exe directly. Settings apply to the running taskbar as you edit them.
+- **Quit**. Choose **Quit Lightbar** from its context menu. Use lightbar.exe --restore to bring back the Windows taskbar if needed.
+
+Start stays at the leading edge, applications default to left alignment, and the tray and clock are at the trailing edge. The Task Manager button, CPU meter, custom Alt+Tab and hover magnification are opt-in. Auto-hide follows the Windows preference initially. The Settings app can select its own mode, reveal and hide delays, slide duration, floating inset, and fullscreen reveal policy.
+
+Settings import and export use JSON. The configuration stores local icon paths, so keep the files accessible after importing on another machine. The Start icon supports PNG, GIF, ICO, SVG, WebP and JPEG, with separate normal, hover and pressed files. GIFs have a bounded frame cache. SVGs render from local vector content. The new options use taskbar.json under %APPDATA%\Lightbar. Existing Lightbar settings, pins and monitor preferences continue to use their existing files.
+
+The [validation report](docs/validation.md) records measured idle usage and live test coverage.
+
+## Build and package
+
+On Windows x64 with stable Rust and the MSVC C++ Build Tools, run:
+
+```powershell
+cargo test --locked --all-targets
+cargo build --release --locked
+.\scripts\Package-Lightbar.ps1
+```
+
+The packaging script produces a portable ZIP and an optional setup executable in dist. Use -PortableOnly to build the ZIP by itself.
+
+## Upstream documentation
+
+The sections below describe features and measurements of SauerExe's original project.
 
 ![Lightbar demo](docs/demo.gif)
 

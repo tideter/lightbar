@@ -194,15 +194,6 @@ pub fn remember_autohide(on: bool) -> bool {
     state == old || write_state(state)
 }
 
-/// Schalter "Automatisch ausblenden" im Kontextmenü der Leiste. Mit
-/// übernommener Windows-Leiste wird nur der gemerkte Originalzustand geändert
-/// (Explorer bleibt von uns auf Ausblenden); sonst direkt die Windows-Einstellung.
-pub unsafe fn choose_autohide(on: bool) {
-    if !(active() && remember_autohide(on)) {
-        appbar_state(Some(if on { ABS_AUTOHIDE } else { ABS_ALWAYSONTOP }));
-    }
-}
-
 /// Explorers (versteckte) Leiste auf "automatisch ausblenden" stellen, damit
 /// sie keinen Platz reserviert. Nach der Übernahme und nachdem der Nutzer die
 /// Einstellung abgeschaltet hat – sonst reservierte Explorers unsichtbare
@@ -489,16 +480,27 @@ pub unsafe fn handle_args() -> bool {
     let arg = std::env::args().nth(1).unwrap_or_default();
     match arg.as_str() {
         "--install" => {
-            close_running();
             let (Ok(me), Some(dir)) = (std::env::current_exe(), install_dir()) else { return true };
             let target = dir.join("lightbar.exe");
-            let _ = std::fs::create_dir_all(&dir);
-            // Kurz warten, bis die alte Instanz die Datei freigibt.
-            for _ in 0..20 {
-                if me == target || std::fs::copy(&me, &target).is_ok() {
-                    break;
+            let Source = me.parent().unwrap_or(Path::new("."));
+            close_running();
+            let Settings = FindWindowW(w16("LightbarSettingsWindow").as_ptr(), null());
+            if !Settings.is_null() {
+                let mut Result = 0;
+                SendMessageTimeoutW(Settings, WM_CLOSE, 0, 0, SMTO_ABORTIFHUNG, 3000, &mut Result);
+            }
+            for Name in ["LICENSE", "THIRD-PARTY-NOTICES.txt", "lightbar-settings.exe", "lightbar.exe"] {
+                let File = Source.join(Name);
+                let Destination = dir.join(Name);
+                if File == Destination || (!File.exists() && Name != "lightbar.exe") {
+                    continue;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(250));
+                let Result = std::fs::read(&File).and_then(|Bytes| crate::util::write_atomic(&Destination, &Bytes));
+                if let Err(Error) = Result {
+                    let Message = w16(&format!("Could not install {Name}. {Error}"));
+                    MessageBoxW(null_mut(), Message.as_ptr(), w16("Lightbar setup").as_ptr(), MB_OK | MB_ICONERROR);
+                    std::process::exit(1);
+                }
             }
             let path = target.to_string_lossy().into_owned();
             let run = set_run(Some(&format!("\"{path}\"")));
@@ -506,18 +508,7 @@ pub unsafe fn handle_args() -> bool {
             // sich die zweite Instanz sofort (Mutex).
             let task = set_logon_task(Some(&path));
             crate::util::log(&format!("Installiert (Run-Eintrag: {run}, Aufgabe: {task}, im Paket-Container: {})", in_package()));
-            // Umzug vom früheren Namen: alten Autostart und Programmordner entfernen.
             set_run_named(LEGACY_RUN_NAME, None);
-            if let Ok(local) = std::env::var("LOCALAPPDATA") {
-                // Die alte exe ist evtl. noch kurz gesperrt, während sie sich beendet.
-                let old = Path::new(&local).join("Programs").join("rtaskbar");
-                for _ in 0..20 {
-                    if !old.exists() || std::fs::remove_dir_all(&old).is_ok() {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                }
-            }
             shell_open(&path, "", SW_SHOWNORMAL);
             true
         }

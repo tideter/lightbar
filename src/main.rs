@@ -4,6 +4,7 @@
 //! verlangt (App-Katalog, Icons).
 
 #![windows_subsystem = "windows"]
+#![allow(non_snake_case)]
 
 #[macro_use]
 mod i18n;
@@ -23,7 +24,10 @@ mod jumplist;
 mod kbd;
 mod keyhook;
 mod menus;
+mod preferences;
 mod preview;
+mod start_icon;
+mod switcher;
 mod quick;
 mod settings;
 mod shell;
@@ -228,6 +232,7 @@ fn main() {
         glow::create(inst);
         calendar::create(inst);
         tray::create_overflow(inst);
+        switcher::Create(inst);
         keyhook::spawn();
         shell::takeover();
         bar::schedule_rehide();

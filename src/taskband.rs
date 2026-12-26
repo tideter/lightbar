@@ -110,11 +110,15 @@ unsafe fn sync_spin(band: HWND) {
     if band.is_null() {
         return;
     }
-    if spinning().is_empty() {
+    if !crate::bar::AnimatesProgress() || spinning().is_empty() {
         KillTimer(band, TIMER_SPIN);
     } else {
         SetTimer(band, TIMER_SPIN, 50, None);
     }
+}
+
+pub(crate) unsafe fn RefreshAnimation() {
+    sync_spin(BAND.load(Ordering::Relaxed));
 }
 
 /// Sichtbarer Zustand eines Eintrags: (Symbol, Status, Wert).
@@ -194,7 +198,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // Nur die Buttons mit unbestimmtem Fortschritt; ist keiner mehr
             // da (Fenster zu, Button weg), steht der Takt.
             let spin = spinning();
-            if spin.is_empty() {
+            if !crate::bar::AnimatesProgress() || spin.is_empty() {
                 KillTimer(hwnd, TIMER_SPIN);
             } else {
                 crate::bar::invalidate_buttons_of(&spin);

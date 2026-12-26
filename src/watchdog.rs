@@ -236,6 +236,7 @@ pub unsafe fn run(pid: u32) {
             return;
         }
         log(&format!("Wächter: {reason} – starte Lightbar neu"));
+        crate::shell::restore();
         let child = std::env::current_exe().and_then(|me| std::process::Command::new(me).env(WATCHED, "1").spawn());
         let Ok(child) = child else {
             log("Wächter: Neustart fehlgeschlagen, Windows-Taskleiste wird wiederhergestellt");

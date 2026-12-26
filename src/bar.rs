@@ -86,6 +86,8 @@ const TIMER_NET: usize = 14;
 const NET_DEBOUNCE_MS: u32 = 400;
 /// Audiogeräte-Meldungen (Bluetooth verbindet: mehrere hintereinander) bündeln.
 const TIMER_AUDIO: usize = 15;
+const TIMER_START_ICON: usize = 16;
+const TIMER_FOREGROUND_LOCATION: usize = 17;
 const AUDIO_DEBOUNCE_MS: u32 = 300;
 
 /// Energieeinstellung "Bildschirm an/aus" (GUID_CONSOLE_DISPLAY_STATE).
@@ -671,7 +673,57 @@ const fn clock_fallback_w(m: &Metrics) -> i32 {
     CLOCK_W * m.font / 12
 }
 
+#[derive(Clone, Copy)]
+struct Geometry {
+    Height: i32,
+    Icon: i32,
+    Gap: i32,
+    Pad: i32,
+    StartWidth: i32,
+    StartHeight: i32,
+    TaskManager: bool,
+    Tray: bool,
+    Clock: bool,
+}
+
+impl Default for Geometry {
+    fn default() -> Self {
+        Self { Height: 0, Icon: 0, Gap: 0, Pad: 0, StartWidth: 0, StartHeight: 0, TaskManager: false, Tray: true, Clock: true }
+    }
+}
+
+impl Geometry {
+    fn From(Config: &crate::preferences::Config) -> Self {
+        Self {
+            Height: Config.Height,
+            Icon: Config.AppIcon,
+            Gap: Config.Spacing,
+            Pad: Config.Padding,
+            StartWidth: Config.StartWidth,
+            StartHeight: Config.StartHeight,
+            TaskManager: Config.TaskManager,
+            Tray: Config.ShowTray,
+            Clock: Config.ShowClock,
+        }
+    }
+
+    fn Metrics(self, Size: BarSize) -> Metrics {
+        let mut Metrics = metrics(Size);
+        if self.Height > 0 {
+            Metrics.bar_h = self.Height.max(28);
+            Metrics.bar_w_v = self.Height.max(40);
+            Metrics.btn_h = (Metrics.bar_h - 8).max(16);
+        }
+        if self.Icon > 0 {
+            Metrics.icon = self.Icon.max(8);
+            Metrics.btn_w = Metrics.btn_w.max(Metrics.icon + 8);
+        }
+        Metrics
+    }
+}
+
 struct LayoutInput {
+    Geometry: Geometry,
     /// Breite des Fensters.
     width: i32,
     /// Senkrechte Leiste (links/rechts): Länge = Höhe des Fensters.
@@ -737,8 +789,8 @@ fn layout(i: &LayoutInput) -> Layout {
     let normal = LayoutInput { size: BarSize::Normal, clock_w: i2.clock_w.min(clock_fallback_w(&metrics(BarSize::Normal))), ..*i };
     let mut l = layout_horizontal(&normal);
     // Mittig in der dickeren Leiste; die Desktop-Ecke reicht über die ganze Höhe.
-    let h = px(i.dpi, metrics(i.size).bar_h);
-    let dy = (h - px(i.dpi, BAR_H)) / 2;
+    let h = px(i.dpi, i.Geometry.Metrics(i.size).bar_h);
+    let dy = (h - px(i.dpi, i.Geometry.Metrics(BarSize::Normal).bar_h)) / 2;
     let down = |r: &mut RECT| {
         r.top += dy;
         r.bottom += dy;
@@ -765,18 +817,22 @@ fn cramped(l: &Layout, i: &LayoutInput) -> bool {
 /// Waagerechte Aufteilung.
 fn layout_horizontal(i: &LayoutInput) -> Layout {
     let (w, dpi) = (i.width, i.dpi);
-    let gap = px(dpi, BTN_GAP);
-    let m = metrics(i.size);
+    let Geometry = i.Geometry;
+    let gap = px(dpi, BTN_GAP + Geometry.Gap);
+    let m = Geometry.Metrics(i.size);
     let h = px(dpi, m.bar_h);
-    let top = (h - px(dpi, m.btn_h)) / 2;
-    let bottom = top + px(dpi, m.btn_h);
+    let Pad = px(dpi, Geometry.Pad);
+    let CrossPad = Pad.min(h / 4);
+    let ButtonHeight = px(dpi, m.btn_h).min(h - 2 * CrossPad);
+    let top = (h - ButtonHeight) / 2;
+    let bottom = top + ButtonHeight;
     let empty = RECT { left: 0, top, right: 0, bottom };
 
     // Rechte Seite von außen nach innen. Die Desktop-Ecke nur, wenn sie in
     // Windows eingeschaltet ist; die Uhr sitzt knapp daneben.
-    let desktop = RECT { left: w - if i.desktop_corner { px(dpi, DESKTOP_W) } else { 0 }, top: 0, right: w, bottom: h };
+    let desktop = RECT { left: w - Pad - if i.desktop_corner { px(dpi, DESKTOP_W) } else { 0 }, top: 0, right: w - Pad, bottom: h };
     let clock_r = desktop.left - px(dpi, CLOCK_EDGE_GAP);
-    let clock = RECT { left: clock_r - px(dpi, i.clock_w), top, right: clock_r, bottom };
+    let clock = RECT { left: clock_r - if Geometry.Clock { px(dpi, i.clock_w) } else { 0 }, top, right: clock_r, bottom };
     let status = if i.primary {
         let glyphs = 2 + i.battery as i32;
         let status_r = clock.left - px(dpi, 4);
@@ -795,17 +851,17 @@ fn layout_horizontal(i: &LayoutInput) -> Layout {
     };
     let tray_r = |kbd: bool| kbd_rect(kbd).left - px(dpi, 4);
     let tw = px(dpi, m.tray_w);
-    let n_tray = if i.primary { i.n_tray } else { 0 };
-    let chevron_needed = |shown: usize| i.primary && (i.hidden_tray || shown < n_tray);
+    let n_tray = if i.primary && Geometry.Tray { i.n_tray } else { 0 };
+    let chevron_needed = |shown: usize| i.primary && Geometry.Tray && (i.hidden_tray || shown < n_tray);
     let right_start = |kbd: bool, shown: usize| tray_r(kbd) - (shown as i32 + chevron_needed(shown) as i32) * tw;
 
-    // Linke Seite: Usage, dann Task-Manager.
-    let margin = px(dpi, 8);
-    let left_end = |usage: bool| match (i.primary, usage) {
-        (false, _) => 0,
-        (true, true) => margin + px(dpi, usage_w(&m)) + px(dpi, 4) + px(dpi, TASKMGR_W),
-        (true, false) => margin + px(dpi, TASKMGR_W),
+    let StartLeft = Pad + px(dpi, BTN_GAP);
+    let StartWidth = px(dpi, if Geometry.StartWidth == 0 { m.btn_w.min(BTN_W) } else { Geometry.StartWidth.max(16) });
+    let StartHeight = if Geometry.StartHeight == 0 { ButtonHeight } else { px(dpi, Geometry.StartHeight.max(16)).min(h - 2 * CrossPad) };
+    let AuxWidth = |Usage: bool| {
+        if Usage { px(dpi, usage_w(&m)) + gap } else { 0 }
     };
+    let ManagerWidth = if i.primary && Geometry.TaskManager { px(dpi, TASKMGR_W) + gap } else { 0 };
 
     let count = i.n_tasks as i32 + 1;
     // Suche und Aufgabenansicht hinter Start, wie in Windows eingeschaltet
@@ -820,8 +876,10 @@ fn layout_horizontal(i: &LayoutInput) -> Layout {
         let s = search_w(mode, bw);
         (if s > 0 { s + gap } else { 0 }) + if tv { bw + gap } else { 0 }
     };
-    let need = |mode: u32, tv: bool, bw: i32| count * bw + (count - 1) * gap + extra(mode, tv, bw);
-    let room = |usage: bool, kbd: bool, shown: usize| right_start(kbd, shown) - left_end(usage) - 2 * gap;
+    let need = |mode: u32, tv: bool, bw: i32| (count - 1) * (bw + gap) + extra(mode, tv, bw);
+    let room = |usage: bool, kbd: bool, shown: usize| {
+        right_start(kbd, shown) - StartLeft - StartWidth - 2 * gap - AuxWidth(usage) - ManagerWidth
+    };
     let (mut usage, mut shown, mut bw, mut search, mut task_view) = (i.primary && i.usage, n_tray, px(dpi, m.btn_w), i.search, i.task_view);
     let mut kbd = i.primary && i.kbd;
     let min_bw = px(dpi, BTN_MIN_W);
@@ -836,7 +894,7 @@ fn layout_horizontal(i: &LayoutInput) -> Layout {
         } else if search >= 2 {
             search = 1; // Suchfeld wird zum Symbol.
         } else if bw > min_bw {
-            bw = ((room(usage, kbd, shown) - extra(search, task_view, bw) + gap) / count - gap).clamp(min_bw, bw - 1);
+            bw = ((room(usage, kbd, shown) - extra(search, task_view, bw) + gap) / (count - 1).max(1) - gap).clamp(min_bw, bw - 1);
         } else if task_view {
             task_view = false;
         } else if search > 0 {
@@ -852,18 +910,24 @@ fn layout_horizontal(i: &LayoutInput) -> Layout {
 
     // Apps: mittig (über die ganze Breite) oder links, wie in Windows eingestellt;
     // nie über die Elemente links und rechts hinaus.
-    let lo = left_end(usage) + gap;
-    let hi = right_start(kbd, shown) - gap;
+    let AuxRight = right_start(kbd, shown) - gap;
+    let hi = AuxRight - AuxWidth(usage) - ManagerWidth;
+    let start = RECT {
+        left: StartLeft,
+        right: (StartLeft + StartWidth).min((hi - gap).max(StartLeft + 1)),
+        top: (h - StartHeight) / 2,
+        bottom: (h + StartHeight) / 2,
+    };
+    let lo = start.right + gap;
     let fixed = extra(search, task_view, bw);
-    let fit = (((hi - lo - fixed + gap) / (bw + gap)).max(1) as usize).min(count as usize);
-    let total = (count * bw + (count - 1) * gap).min(fit as i32 * (bw + gap) - gap) + fixed;
+    let fit = 1 + (((hi - lo - fixed + gap) / (bw + gap)).max(0) as usize).min(i.n_tasks);
+    let total = (fit - 1) as i32 * (bw + gap) + fixed;
     let mut x = if i.align_left { lo } else { ((w - total) / 2).clamp(lo, (hi - total).max(lo)) };
     let mut next = |width: i32| {
         let r = RECT { left: x, top, right: x + width, bottom };
         x += width + gap;
         r
     };
-    let start = next(bw);
     let search_r = if search > 0 { next(search_w(search, bw)) } else { empty };
     let taskview = if task_view { next(bw) } else { empty };
     // Passen nicht alle, wird der letzte Platz zum "…"-Knopf für den Rest.
@@ -875,11 +939,9 @@ fn layout_horizontal(i: &LayoutInput) -> Layout {
     let tray_l = tray_r - shown as i32 * tw;
     let tray = (0..shown as i32).map(|n| RECT { left: tray_l + n * tw, top, right: tray_l + (n + 1) * tw, bottom }).collect();
     let chevron = chevron_needed(shown).then(|| RECT { left: tray_l - tw, top, right: tray_l, bottom });
-    let usage_r = if usage { RECT { left: margin, top, right: margin + px(dpi, usage_w(&m)), bottom } } else { empty };
-    let taskmgr = if i.primary {
-        // Direkt rechts neben der Usage-Anzeige (oder ganz links, wenn die aus ist).
-        let tm_left = if usage { usage_r.right + px(dpi, 4) } else { margin };
-        RECT { left: tm_left, top, right: tm_left + px(dpi, TASKMGR_W), bottom }
+    let usage_r = if usage { RECT { left: hi + gap, top, right: hi + AuxWidth(usage), bottom } } else { empty };
+    let taskmgr = if ManagerWidth != 0 && AuxRight - ManagerWidth >= start.right {
+        RECT { left: AuxRight - ManagerWidth + gap, top, right: AuxRight, bottom }
     } else {
         empty
     };
@@ -894,27 +956,36 @@ fn layout_horizontal(i: &LayoutInput) -> Layout {
 /// eine Spalte und entfällt.
 fn layout_vertical(i: &LayoutInput) -> Layout {
     let (w, len, dpi) = (i.width, i.length, i.dpi);
-    let gap = px(dpi, BTN_GAP);
-    let m = metrics(i.size);
-    let margin = px(dpi, 4);
+    let Geometry = i.Geometry;
+    let gap = px(dpi, BTN_GAP + Geometry.Gap);
+    let m = Geometry.Metrics(i.size);
+    let margin = px(dpi, 4 + Geometry.Pad).min(w / 3);
+    let EndPad = px(dpi, Geometry.Pad);
     let (left, right) = (margin, w - margin);
     let row = |top: i32, h: i32| RECT { left, top, right, bottom: top + h };
     let empty = RECT { left, top: 0, right: left, bottom: 0 };
 
     // Unten von außen nach innen.
-    let desktop = RECT { left: 0, top: len - if i.desktop_corner { px(dpi, DESKTOP_W) } else { 0 }, right: w, bottom: len };
-    let clock = row(desktop.top - px(dpi, CLOCK_EDGE_GAP) - px(dpi, m.clock_h_v), px(dpi, m.clock_h_v));
+    let desktop = RECT { left: 0, top: len - EndPad - if i.desktop_corner { px(dpi, DESKTOP_W) } else { 0 }, right: w, bottom: len - EndPad };
+    let ClockHeight = if Geometry.Clock { px(dpi, m.clock_h_v) } else { 0 };
+    let clock = row(desktop.top - px(dpi, CLOCK_EDGE_GAP) - ClockHeight, ClockHeight);
     let status = if i.primary { row(clock.top - px(dpi, 4) - px(dpi, m.status_h_v), px(dpi, m.status_h_v)) } else { RECT { top: clock.top, bottom: clock.top, ..empty } };
-    let n_tray = if i.primary { i.n_tray } else { 0 };
+    let n_tray = if i.primary && Geometry.Tray { i.n_tray } else { 0 };
     let cell = px(dpi, m.tray_w);
     let cols = ((right - left) / cell).max(1);
-    let chevron_needed = |shown: usize| i.primary && (i.hidden_tray || shown < n_tray);
+    let chevron_needed = |shown: usize| i.primary && Geometry.Tray && (i.hidden_tray || shown < n_tray);
     let tray_rows = |shown: usize| (shown as i32 + chevron_needed(shown) as i32 + cols - 1) / cols;
     // Eingabesprache als eigene Zeile über den Status-Symbolen.
     let kbd = if i.primary && i.kbd { row(status.top - px(dpi, 4) - px(dpi, m.kbd_h_v), px(dpi, m.kbd_h_v)) } else { RECT { top: status.top, bottom: status.top, ..empty } };
     let tray_top = |shown: usize| kbd.top - px(dpi, 4) - tray_rows(shown) * cell;
 
-    let top_end = if i.primary { px(dpi, 8) + px(dpi, TASKMGR_W) } else { 0 };
+    let StartTop = EndPad + px(dpi, BTN_GAP);
+    let StartHeight = px(dpi, if Geometry.StartHeight == 0 { m.btn_h } else { Geometry.StartHeight.max(16) });
+    let StartWidth = if Geometry.StartWidth == 0 { right - left } else { px(dpi, Geometry.StartWidth.max(16)).min(right - left) };
+    let start = RECT { left: (w - StartWidth) / 2, right: (w + StartWidth) / 2, top: StartTop, bottom: StartTop + StartHeight };
+    let top_end = start.bottom;
+    let ManagerHeight = if i.primary && Geometry.TaskManager { px(dpi, TASKMGR_W) + gap } else { 0 };
+    let tray_top = |shown| tray_top(shown) - ManagerHeight;
     // Start, dann Suche (als Symbol) und Aufgabenansicht, wenn eingeschaltet.
     // Bleibt für die Apps nicht einmal der "…"-Knopf, fallen erst die
     // Aufgabenansicht, dann die Suche weg (Apps gehen vor).
@@ -955,7 +1026,6 @@ fn layout_vertical(i: &LayoutInput) -> Layout {
         y += bh + gap;
         r
     };
-    let start = next();
     let search = if srch { next() } else { empty };
     let taskview = if tv { next() } else { empty };
     // Plätze für Apps nach Start, Suche und Aufgabenansicht.
@@ -969,13 +1039,13 @@ fn layout_vertical(i: &LayoutInput) -> Layout {
     let grid_left = left + (right - left - cols * cell) / 2;
     let at = |n: i32| {
         let (c, r) = (n % cols, n / cols);
-        let (x, y) = (grid_left + c * cell, tray_top(shown) + r * cell);
+        let (x, y) = (grid_left + c * cell, tray_top(shown) + ManagerHeight + r * cell);
         RECT { left: x, top: y, right: x + cell, bottom: y + cell }
     };
     let chevron = chevron_needed(shown).then(|| at(0));
     let first = chevron.is_some() as i32;
     let tray = (0..shown as i32).map(|n| at(first + n)).collect();
-    let taskmgr = if i.primary { row(px(dpi, 8), px(dpi, TASKMGR_W)) } else { empty };
+    let taskmgr = if ManagerHeight > 0 { row(tray_top(shown), ManagerHeight - gap) } else { empty };
     Layout { usage: empty, show_usage: false, taskmgr, start, search, search_mode: srch as u32, taskview, tasks, tray, chevron, more, kbd, status, clock, desktop }
 }
 
@@ -1007,10 +1077,13 @@ unsafe fn current_layout(hwnd: HWND) -> Option<(Layout, Vec<(usize, HICON)>)> {
     let settings = crate::settings::get();
     let vertical = crate::display::edge().vertical();
     let size = settings.bar_size.resolve(crate::display::small_buttons());
-    let l = layout(&LayoutInput {
-        width: rc.right,
+    let Config = crate::preferences::Get();
+    let (Width, Height, X, Y) = ContentSize(hwnd, rc.right, rc.bottom);
+    let mut l = layout(&LayoutInput {
+        Geometry: Geometry::From(&Config),
+        width: Width,
         vertical,
-        length: rc.bottom,
+        length: Height,
         dpi,
         n_tasks: n,
         n_tray: tray.len(),
@@ -1019,7 +1092,7 @@ unsafe fn current_layout(hwnd: HWND) -> Option<(Layout, Vec<(usize, HICON)>)> {
         kbd: kbd && settings.input_lang,
         primary,
         usage: settings.show_usage && !settings.presentation && (settings.usage_claude || settings.usage_codex),
-        align_left: crate::display::align_left(),
+        align_left: Config.AlignLeft(),
         size,
         desktop_corner: crate::display::desktop_corner(),
         // Suche und Aufgabenansicht nur auf der Hauptleiste (wie bei Windows
@@ -1028,6 +1101,11 @@ unsafe fn current_layout(hwnd: HWND) -> Option<(Layout, Vec<(usize, HICON)>)> {
         task_view: primary && crate::display::task_view_button(),
         clock_w: crate::clockfmt::width(&clock_spec(&settings, vertical), &clock_font(&settings, size), dpi) + 2 * CLOCK_PAD,
     });
+    for Rect in [&mut l.usage, &mut l.taskmgr, &mut l.start, &mut l.search, &mut l.taskview, &mut l.kbd, &mut l.status, &mut l.clock, &mut l.desktop]
+        .into_iter().chain(l.tasks.iter_mut()).chain(l.tray.iter_mut()).chain(l.more.iter_mut()).chain(l.chevron.iter_mut())
+    {
+        OffsetRect(Rect, X, Y);
+    }
     if primary {
         tray::set_shown(l.tray.len());
         tray.truncate(l.tray.len());
@@ -1166,7 +1244,7 @@ unsafe fn exe_icon(exe: &str, size: i32) -> HICON {
     }
 }
 
-unsafe fn window_icon(h: HWND) -> HICON {
+pub(crate) unsafe fn window_icon(h: HWND) -> HICON {
     for which in [ICON_BIG, ICON_SMALL2] {
         let mut r: usize = 0;
         if SendMessageTimeoutW(h, WM_GETICON, which as usize, 0, SMTO_ABORTIFHUNG, 50, &mut r) != 0
@@ -1182,6 +1260,18 @@ unsafe fn window_icon(h: HWND) -> HICON {
         }
     }
     LoadIconW(null_mut(), IDI_APPLICATION)
+}
+
+pub(crate) unsafe fn SwitcherIcon(Window: HWND) -> HICON {
+    let Cached = with(|State| State.groups.iter().find(|Group| Group.windows.contains(&Window)).map(|Group| Group.icon)).flatten();
+    let Icon = Cached.filter(|Icon| !Icon.is_null()).unwrap_or_else(|| {
+        for Index in [GCLP_HICON, GCLP_HICONSM] {
+            let Icon = GetClassLongPtrW(Window, Index) as HICON;
+            if !Icon.is_null() { return Icon }
+        }
+        LoadIconW(null_mut(), IDI_APPLICATION)
+    });
+    CopyIcon(Icon)
 }
 
 /// Gruppenschlüssel eines Fensters (siehe `key_of`), notfalls das Fenster selbst.
@@ -1247,7 +1337,7 @@ unsafe fn refresh_inner(hwnd: HWND, refetch: Option<HWND>) {
     let mut found: Vec<HWND> = Vec::new();
     EnumWindows(Some(enum_cb), &mut found as *mut _ as LPARAM);
     found.reverse();
-    let icon_size = metrics(bar_size()).icon;
+    let icon_size = Geometry::From(&crate::preferences::Get()).Metrics(bar_size()).icon;
     let Some((mut old, size, cached_size, mut pins, mut info, user_order, hints)) = with(|s| {
         let size = px(s.dpi, icon_size);
         let cached = s.icon_px;
@@ -1416,7 +1506,7 @@ mod dragdrop;
 
 // ---------------------------------------------------------------- Aktionen
 
-unsafe fn activate(h: HWND) {
+pub(crate) unsafe fn activate(h: HWND) {
     if IsIconic(h) != 0 {
         // Asynchron: Ein hängendes Programm darf die Leiste nicht mit einfrieren.
         ShowWindowAsync(h, SW_RESTORE);
@@ -1662,7 +1752,7 @@ fn app_name(exe: &str) -> String {
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }
 
-unsafe fn window_title(h: HWND) -> String {
+pub(crate) unsafe fn window_title(h: HWND) -> String {
     let mut buf = [0u16; 256];
     let n = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32);
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
@@ -1789,7 +1879,8 @@ unsafe fn bar_menu(hwnd: HWND) {
         hwnd,
         &[
             Item::Cmd(1, t!("Task-Manager", "Task Manager")),
-            Item::Cmd(2, t!("Taskleisteneinstellungen", "Taskbar settings")),
+            Item::Cmd(31, t!("Lightbar-Einstellungen", "Lightbar settings")),
+            Item::Cmd(2, t!("Windows-Taskleisteneinstellungen", "Windows taskbar settings")),
             Item::Sep,
             Item::Sub(
                 t!("Leuchtrand", "Glow edge"),
@@ -1836,6 +1927,7 @@ unsafe fn bar_menu(hwnd: HWND) {
         1 => shell_open("taskmgr.exe", "", SW_SHOWNORMAL),
         // Auch die Auswahl der sichtbaren Tray-Icons: wir lesen dieselbe Einstellung.
         2 => shell_open("ms-settings:taskbar", "", SW_SHOWNORMAL),
+        31 => OpenSettings(),
         10 => crate::glow::set_style(GlowStyle::Aurora),
         11 => crate::glow::set_style(GlowStyle::Accent),
         12 => crate::glow::set_style(GlowStyle::Neon),
@@ -1859,8 +1951,13 @@ unsafe fn bar_menu(hwnd: HWND) {
         // Wie in Windows (Personalisierung → Taskleiste); mit übernommener
         // Windows-Leiste nur als gemerkter Originalzustand (siehe `autohide_wanted`).
         29 => {
-            crate::shell::choose_autohide(!autohide_on());
-            sync_autohide();
+            let mut Config = (*crate::preferences::Get()).clone();
+            Config.AutoHide = if autohide_on() { 1 } else { 2 };
+            if let Some(Path) = crate::preferences::Path() {
+                if Config.Save(&Path).is_ok() {
+                    ApplyPreferences();
+                }
+            }
         }
         15 => crate::settings::update(|s| {
             s.show_usage = !s.show_usage;
@@ -1946,6 +2043,7 @@ unsafe fn tip_text(hit: Hit) -> String {
             crate::clockfmt::long_date(&st)
         }
         Hit::Desktop => t!("Desktop anzeigen", "Show desktop").into(),
+        Hit::TaskMgr if !CpuEnabled() => t!("Task-Manager", "Task Manager").into(),
         Hit::TaskMgr => {
             let (cpu, ram) = with(|s| (s.cpu, s.ram)).unwrap_or((0.0, 0.0));
             tf!("Task-Manager\nCPU {:.0} %  ·  Arbeitsspeicher {:.0} %", "Task Manager\nCPU {:.0}%  ·  Memory {:.0}%", cpu, ram)
@@ -2011,7 +2109,11 @@ unsafe fn show_tip(hwnd: HWND) {
     let dpi = bar_dpi(hwnd);
     let Some(r) = rect_of(hwnd, hover) else { return };
     let anchor = element_anchor(hwnd, r);
-    if let Some((targets, icon)) = window_at(hover) {
+    let Config = crate::preferences::Get();
+    if !fully_shown(hwnd) {
+        return;
+    }
+    if let Some((targets, icon)) = window_at(hover).filter(|_| Config.Thumbnails && !Config.GamingMode) {
         crate::preview::show(&targets, icon, anchor, dpi);
     } else {
         crate::tooltip::show(&tip_text(hover), anchor, dpi);
@@ -2101,6 +2203,10 @@ fn clock_ticks_seconds() -> bool {
 
 /// Uhr-Zeitgeber auf den nächsten Sekunden- bzw. Minutenwechsel stellen.
 unsafe fn schedule_clock(hwnd: HWND) {
+    if !crate::preferences::Get().ShowClock || !fully_shown(hwnd) {
+        KillTimer(hwnd, TIMER_TICK);
+        return;
+    }
     let mut st: SYSTEMTIME = zeroed();
     GetLocalTime(&mut st);
     let ms = st.wMilliseconds as u32;
@@ -2190,6 +2296,9 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
     if event == EVENT_OBJECT_HIDE && !is_known(h) {
         return;
     }
+    if event == EVENT_OBJECT_LOCATIONCHANGE && h != GetForegroundWindow() {
+        return;
+    }
     PostMessageW(self::hwnd(), WM_BAR_EVENT, event as usize, 0);
 }
 
@@ -2222,6 +2331,29 @@ pub unsafe fn invalidate_buttons_of(windows: &[HWND]) {
     }
 }
 
+thread_local! {
+    static FOREGROUND_HOOK: std::cell::Cell<(u32, windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK)> = const { std::cell::Cell::new((0, null_mut())) };
+}
+
+unsafe fn WatchForegroundLocation() {
+    use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
+    let mut Process = 0;
+    let Thread = GetWindowThreadProcessId(GetForegroundWindow(), &mut Process);
+    FOREGROUND_HOOK.with(|Current| {
+        let (Previous, Hook) = Current.get();
+        if Previous == Thread {
+            return;
+        }
+        if !Hook.is_null() {
+            UnhookWinEvent(Hook);
+        }
+        let Hook = if Thread == 0 { null_mut() } else {
+            SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, null_mut(), Some(win_event), Process, Thread, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
+        };
+        Current.set((Thread, Hook));
+    });
+}
+
 /// Vordergrundwechsel, Cloaking (virtuelle Desktops) und Ein-/Ausblenden abonnieren.
 unsafe fn install_win_events() {
     use windows_sys::Win32::UI::Accessibility::SetWinEventHook;
@@ -2229,6 +2361,7 @@ unsafe fn install_win_events() {
     SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, null_mut(), Some(win_event), 0, 0, flags);
     SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, null_mut(), Some(win_event), 0, 0, flags);
     SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE, null_mut(), Some(win_event), 0, 0, flags);
+    WatchForegroundLocation();
 }
 
 /// Win+1…9: n-ten Button aktivieren oder starten.
@@ -2576,7 +2709,11 @@ unsafe fn set_pos(hwnd: HWND) {
     reset_fonts();
     dock(hwnd, dpi);
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-    let icon = exe_icon(&format!("{root}\\System32\\Taskmgr.exe"), px(dpi, 20));
+    let icon = if crate::preferences::Get().TaskManager {
+        exe_icon(&format!("{root}\\System32\\Taskmgr.exe"), px(dpi, 20))
+    } else {
+        null_mut()
+    };
     with(|s| {
         if !s.taskmgr_icon.is_null() {
             DestroyIcon(s.taskmgr_icon);
@@ -2816,6 +2953,14 @@ fn approach(v: &mut f32, target: f32, speed: f32, eps: f32, moving: &mut bool) {
 
 /// Animation anstoßen (läuft mit ~60 fps, bis alles ruht).
 unsafe fn kick(hwnd: HWND) {
+    if !fully_shown(hwnd) || IsWindowVisible(hwnd) == 0 {
+        return;
+    }
+    if crate::preferences::Get().GamingMode {
+        step_anim(hwnd);
+        InvalidateRect(hwnd, null(), 0);
+        return;
+    }
     // Den Animationszustand teilen sich alle Leisten; rechnen darf immer nur
     // eine (die zuletzt angestoßene). Zwei Leisten mit unterschiedlicher
     // Skalierung oder Breite zögen ihn sonst endlos in verschiedene Richtungen.
@@ -2920,16 +3065,18 @@ unsafe fn step_anim(hwnd: HWND) -> (bool, Vec<usize>) {
     let vertical = crate::display::edge().vertical();
     let mut bar_origin = POINT { x: 0, y: 0 };
     ClientToScreen(hwnd, &mut bar_origin);
+    let Gaming = crate::preferences::Get().GamingMode;
     let (moving, new_buttons, pulsing) = with(|s| {
         let d = dpi;
         let mut moving = false;
+        let Speed = if Gaming { 1.0 } else { 0.22 };
         let hover_id = hit_id(s.hover, &s.groups);
         if let Some(id) = &hover_id {
             s.anim.hover.entry(id.clone()).or_insert(0.0);
         }
         for (id, v) in s.anim.hover.iter_mut() {
             let target = if Some(id) == hover_id.as_ref() { 1.0 } else { 0.0 };
-            approach(v, target, 0.22, 0.01, &mut moving);
+            approach(v, target, Speed, 0.01, &mut moving);
         }
         s.anim.hover.retain(|id, v| *v > 0.0 || Some(id) == hover_id.as_ref());
 
@@ -2946,15 +3093,15 @@ unsafe fn step_anim(hwnd: HWND) -> (bool, Vec<usize>) {
             } else {
                 px(d, 6) as f32
             };
-            approach(s.anim.ind.entry(id.clone()).or_insert(0.0), ind, 0.22, 0.3, &mut moving);
-            approach(s.anim.appear.entry(id.clone()).or_insert(0.0), 1.0, 0.16, 0.01, &mut moving);
+            approach(s.anim.ind.entry(id.clone()).or_insert(0.0), ind, Speed, 0.3, &mut moving);
+            approach(s.anim.appear.entry(id.clone()).or_insert(0.0), 1.0, if Gaming { 1.0 } else { 0.16 }, 0.01, &mut moving);
             if !s.anim.x.contains_key(&id) && had_buttons {
                 new_buttons.push(along(vertical, bar_origin.x, bar_origin.y) + mid(vertical, r));
             }
             // Relativ zum Startknopf: Haupt- und Zweitleiste haben verschiedene
             // Breiten. Gleiten entlang der Leiste (senkrecht nach y).
             let rel = (lead(vertical, r) - lead(vertical, &l.start)) as f32;
-            approach(s.anim.x.entry(id.clone()).or_insert(rel), rel, 0.22, 0.5, &mut moving);
+            approach(s.anim.x.entry(id.clone()).or_insert(rel), rel, Speed, 0.5, &mut moving);
             live.push(id);
         }
         s.anim.ind.retain(|k, _| live.contains(k));
@@ -3014,7 +3161,7 @@ unsafe fn sync_glow(hwnd: HWND) {
 // ----------------------------------------------- Vollbild & maximierte Fenster
 
 unsafe fn same_monitor(a: HWND, b: HWND) -> bool {
-    MonitorFromWindow(a, MONITOR_DEFAULTTONEAREST) == MonitorFromWindow(b, MONITOR_DEFAULTTONEAREST)
+    MonitorFromWindow(a, MONITOR_DEFAULTTONEAREST) == bar_monitor(b)
 }
 
 /// Echtes Vollbild-Fenster ohne Rahmen (Spiele, Videoplayer): weder
@@ -3091,7 +3238,7 @@ unsafe fn fit_window(bar: HWND, h: HWND, edge: crate::display::Edge, work: RECT)
 /// Deckt das Vordergrundfenster den ganzen Monitor ab (Spiel, Video, F11)?
 /// Maximierte Fenster zählen nicht – die lassen die Leiste frei.
 unsafe fn foreground_fullscreen(bar: HWND) -> bool {
-    let fg = GetForegroundWindow();
+    let fg = crate::switcher::ForegroundSource(GetForegroundWindow());
     // Maximierte Fenster lassen die Leiste frei – außer rahmenlose (Spiele und
     // Videoplayer maximieren sich ohne Titelleiste über den ganzen Monitor).
     if fg.is_null() || (IsZoomed(fg) != 0 && !borderless(fg)) || !same_monitor(fg, bar) {
@@ -3135,7 +3282,7 @@ pub unsafe fn schedule_refresh() {
 
 /// Bei Vollbild ausblenden, danach wieder zeigen – wie die Windows-Leiste.
 unsafe fn update_fullscreen(hwnd: HWND) {
-    let now = foreground_fullscreen(hwnd);
+    let now = !crate::preferences::Get().FullscreenReveal && foreground_fullscreen(hwnd);
     let changed = with(|s| std::mem::replace(&mut s.fullscreen, now) != now).unwrap_or(false);
     if !changed {
         return;
@@ -3143,10 +3290,12 @@ unsafe fn update_fullscreen(hwnd: HWND) {
     if now {
         crate::preview::hide();
         crate::tooltip::hide();
+        PauseBar(hwnd);
         ShowWindow(hwnd, SW_HIDE);
         SetTimer(self::hwnd(), TIMER_FULL, 1000, None);
     } else {
         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        ResumeBar(hwnd);
     }
     crate::glow::sync();
 }
@@ -3210,10 +3359,11 @@ unsafe fn draw_taskmgr(dc: HDC, r: &RECT, dpi: u32, hover: f32, icon: HICON, cpu
     }
     let is = px(dpi, 20);
     let cx = (r.left + r.right) / 2;
-    let iy = r.top + px(dpi, 6);
+    let iy = if CpuEnabled() { r.top + px(dpi, 6) } else { (r.top + r.bottom - is) / 2 };
     if !icon.is_null() {
         DrawIconEx(dc, cx - is / 2, iy, icon, is, is, 0, null_mut(), DI_NORMAL);
     }
+    if !CpuEnabled() { return; }
     let track = RECT { left: cx - px(dpi, 10), top: r.bottom - px(dpi, 8), right: cx + px(dpi, 10), bottom: r.bottom - px(dpi, 5) };
     round(dc, &track, rgb(64, 64, 64), px(dpi, 3));
     let w = ((track.right - track.left) as f32 * cpu / 100.0).round() as i32;
@@ -3392,7 +3542,7 @@ unsafe fn bar_monitor(hwnd: HWND) -> HMONITOR {
 }
 
 /// Skalierung des Monitors, zu dem eine Leiste gehört (siehe `bar_monitor`).
-unsafe fn monitor_dpi(hwnd: HWND) -> u32 {
+pub(crate) unsafe fn monitor_dpi(hwnd: HWND) -> u32 {
     let (mut x, mut y) = (0u32, 0u32);
     if GetDpiForMonitor(bar_monitor(hwnd), MDT_EFFECTIVE_DPI, &mut x, &mut y) == 0 && x > 0 {
         x.max(96)
@@ -3419,10 +3569,168 @@ unsafe fn monitor_rect(h: HWND, work: bool) -> RECT {
     }
 }
 
+unsafe fn OpenSettings() {
+    match std::env::current_exe().and_then(|Path| std::process::Command::new(Path.with_file_name("lightbar-settings.exe")).spawn()) {
+        Ok(_) => {}
+        Err(_) => {
+            MessageBoxW(hwnd(), w16("Place lightbar-settings.exe next to lightbar.exe.").as_ptr(), w16("Lightbar settings").as_ptr(), MB_OK | MB_ICONERROR);
+        }
+    }
+}
+
+unsafe fn ApplyPreferences() {
+    let Previous = crate::preferences::Get();
+    if !crate::preferences::Reload() {
+        return;
+    }
+    let Current = crate::preferences::Get();
+    if Previous.NormalIcon != Current.NormalIcon || Previous.HoverIcon != Current.HoverIcon || Previous.PressedIcon != Current.PressedIcon {
+        crate::start_icon::Clear();
+    }
+    if Previous.Switcher != Current.Switcher || Previous.PreviewWidth != Current.PreviewWidth
+        || Previous.PreviewHeight != Current.PreviewHeight || Previous.SwitcherBackground != Current.SwitcherBackground
+        || Previous.SwitcherOpacity != Current.SwitcherOpacity || Previous.SwitcherSpacing != Current.SwitcherSpacing
+    {
+        crate::switcher::Close(false);
+        crate::switcher::Sync();
+    }
+    sync_autohide();
+    apply_style(true);
+    fullscreen_marks_changed();
+    SyncCpuTimer();
+    crate::glow::sync();
+    crate::taskband::RefreshAnimation();
+}
+
+pub(crate) unsafe fn StartClick() {
+    if crate::preferences::Get().UseWindowsStart {
+        send_keys(&[(VK_LWIN, false), (VK_LWIN, true)]);
+    } else {
+        crate::start::toggle(false);
+    }
+}
+
+fn CpuEnabled() -> bool {
+    let Config = crate::preferences::Get();
+    Config.TaskManager && Config.CpuMeter && !Config.GamingMode
+}
+
+unsafe fn SyncCpuTimer() {
+    let Bar = hwnd();
+    if CpuEnabled() && fully_shown(Bar) && IsWindowVisible(Bar) != 0 {
+        SetTimer(Bar, TIMER_CPU, 2000, None);
+    } else {
+        KillTimer(Bar, TIMER_CPU);
+    }
+}
+
+unsafe fn PauseBar(Bar: HWND) {
+    for Timer in [TIMER_ANIM, TIMER_TIP, TIMER_START_ICON, TIMER_TICK, TIMER_CPU] {
+        KillTimer(Bar, Timer);
+    }
+    crate::start_icon::Pause();
+}
+
+pub(crate) unsafe fn AnimatesProgress() -> bool {
+    !crate::preferences::Get().GamingMode && all_bars().into_iter()
+        .any(|Bar| !Bar.is_null() && fully_shown(Bar) && IsWindowVisible(Bar) != 0)
+}
+
+unsafe fn ResumeBar(Bar: HWND) {
+    if fully_shown(Bar) {
+        schedule_clock(Bar);
+        if Bar == hwnd() {
+            SyncCpuTimer();
+        }
+        kick(Bar);
+        crate::taskband::RefreshAnimation();
+        InvalidateRect(Bar, null(), 0);
+    }
+}
+
+fn IconRect(Rect: RECT, Size: i32) -> RECT {
+    let X = (Rect.left + Rect.right - Size) / 2;
+    let Y = (Rect.top + Rect.bottom - Size) / 2;
+    RECT { left: X, top: Y, right: X + Size, bottom: Y + Size }
+}
+
+fn FloatInset(Dpi: u32) -> i32 {
+    let Config = crate::preferences::Get();
+    if Config.Floating { px(Dpi, Config.FloatingInset) } else { 0 }
+}
+
+unsafe fn ContentSize(Bar: HWND, W: i32, H: i32) -> (i32, i32, i32, i32) {
+    use crate::display::Edge::*;
+    let Inset = FloatInset(bar_dpi(Bar));
+    match crate::display::edge() {
+        Bottom => (W - 2 * Inset, H - Inset, Inset, 0),
+        Top => (W - 2 * Inset, H - Inset, Inset, Inset),
+        Left => (W - Inset, H - 2 * Inset, Inset, Inset),
+        Right => (W - Inset, H - 2 * Inset, 0, Inset),
+    }
+}
+
+unsafe fn ApplySurface(Bar: HWND, W: i32, H: i32, Visible: i32) {
+    let Config = crate::preferences::Get();
+    let Edge = crate::display::edge();
+    let Dpi = bar_dpi(Bar);
+    let Alpha = (Config.Opacity * 255 / 100) as u8;
+    let Style = GetWindowLongW(Bar, GWL_EXSTYLE);
+    if Alpha < 255 {
+        if Style & WS_EX_LAYERED as i32 == 0 {
+            SetWindowLongW(Bar, GWL_EXSTYLE, Style | WS_EX_LAYERED as i32);
+        }
+        SetLayeredWindowAttributes(Bar, 0, Alpha, LWA_ALPHA);
+    } else if Style & WS_EX_LAYERED as i32 != 0 {
+        SetWindowLongW(Bar, GWL_EXSTYLE, Style & !(WS_EX_LAYERED as i32));
+    }
+    let Thickness = if Edge.vertical() { W } else { H };
+    if !Config.Floating && Config.Radius == 0 && Visible >= Thickness {
+        SetWindowRgn(Bar, null_mut(), 1);
+        return;
+    }
+
+    let (Width, Height, X, Y) = ContentSize(Bar, W, H);
+    let Diameter = px(Dpi, Config.Radius * 2).min(Width.min(Height)).max(0);
+    let Shape = if Diameter > 0 {
+        CreateRoundRectRgn(X, Y, X + Width, Y + Height, Diameter, Diameter)
+    } else {
+        CreateRectRgn(X, Y, X + Width, Y + Height)
+    };
+    if Shape.is_null() {
+        return;
+    }
+    if Visible < Thickness {
+        let Clip = visible_part(Edge, W, H, Visible);
+        let Clip = CreateRectRgn(Clip.left, Clip.top, Clip.right, Clip.bottom);
+        if !Clip.is_null() {
+            CombineRgn(Shape, Shape, Clip, RGN_AND);
+            DeleteObject(Clip);
+        }
+        if Visible <= FloatInset(Dpi) + STRIP || Config.Radius > 0 {
+            let Strip = match Edge {
+                crate::display::Edge::Bottom => RECT { left: 0, right: W, top: H - Visible, bottom: H - Visible + STRIP },
+                crate::display::Edge::Top => RECT { left: 0, right: W, top: Visible - STRIP, bottom: Visible },
+                crate::display::Edge::Left => RECT { left: Visible - STRIP, right: Visible, top: 0, bottom: H },
+                crate::display::Edge::Right => RECT { left: W - Visible, right: W - Visible + STRIP, top: 0, bottom: H },
+            };
+            let Strip = CreateRectRgn(Strip.left, Strip.top, Strip.right, Strip.bottom);
+            if !Strip.is_null() {
+                CombineRgn(Shape, Shape, Strip, RGN_OR);
+                DeleteObject(Strip);
+            }
+        }
+    }
+    if SetWindowRgn(Bar, Shape, 1) == 0 {
+        DeleteObject(Shape);
+    }
+}
+
 /// Dicke einer Leiste: Höhe oben/unten, Breite links/rechts.
 fn thickness(dpi: u32) -> i32 {
-    let m = metrics(bar_size());
-    px(dpi, if crate::display::edge().vertical() { m.bar_w_v } else { m.bar_h })
+    let Config = crate::preferences::Get();
+    let m = Geometry::From(&Config).Metrics(bar_size());
+    px(dpi, if crate::display::edge().vertical() { m.bar_w_v } else { m.bar_h }) + FloatInset(dpi)
 }
 
 /// Liegt die Leiste schon an ihrer Kante, über die ganze Breite bzw. Höhe und
@@ -3481,6 +3789,8 @@ unsafe fn dock(hwnd: HWND, dpi: u32) {
     SHAppBarMessage(ABM_SETPOS, &mut abd);
     let r = abd.rc;
     MoveWindow(hwnd, r.left, r.top, r.right - r.left, r.bottom - r.top, 1);
+    ApplySurface(hwnd, r.right - r.left, r.bottom - r.top, t);
+    ResumeBar(hwnd);
     ensure_work_area(hwnd);
 }
 
@@ -3512,10 +3822,6 @@ fn same_rect(a: &RECT, b: &RECT) -> bool {
 
 /// Sichtbarer Streifen einer ausgeblendeten Leiste (physische Pixel, wie Windows).
 const STRIP: i32 = 2;
-/// Dauer des Ein- bzw. Ausgleitens.
-const SLIDE_S: f32 = 0.15;
-/// So lange nach dem Verlassen der Maus bleibt die Leiste noch stehen.
-const HIDE_DELAY_MS: u128 = 400;
 /// Nachsehen während der Ausblend-Verzögerung.
 const POLL_MS: u32 = 100;
 /// Nachsehen, solange etwas anderes als die Maus die Leiste hält (Popup,
@@ -3539,6 +3845,7 @@ struct Slide {
     /// Zuletzt gab es einen Grund zum Zeigen (Maus, Popup, Blinken).
     last_want: Instant,
     last_step: Instant,
+    EdgeEntered: Option<Instant>,
     /// Gleitet gerade.
     moving: bool,
     /// Zuletzt gesetzte sichtbare Dicke; -1 = noch nie gesetzt.
@@ -3561,6 +3868,11 @@ fn autohide_on() -> bool {
 /// Übernahme, nach Explorer-Neustarts), und Explorer tut das mitunter
 /// verzögert. Einschalten geht dann über das Kontextmenü der Leiste.
 fn autohide_wanted() -> bool {
+    match crate::preferences::Get().AutoHide {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
     let reg = crate::display::autohide();
     let now: u8 = if reg { 2 } else { 1 };
     let seen = AUTOHIDE_SEEN.swap(now, Ordering::Relaxed);
@@ -3604,7 +3916,7 @@ unsafe fn dock_autohide(hwnd: HWND, full: RECT) {
     let now = Instant::now();
     SLIDES.with(|s| {
         let mut s = s.borrow_mut();
-        let sl = s.entry(hwnd as isize).or_insert(Slide { full, shown: 1.0, show: true, last_want: now, last_step: now, moving: false, applied: -1 });
+        let sl = s.entry(hwnd as isize).or_insert(Slide { full, shown: 1.0, show: true, last_want: now, last_step: now, moving: false, applied: -1, EdgeEntered: None });
         sl.full = full;
         sl.applied = -1;
     });
@@ -3665,12 +3977,11 @@ unsafe fn apply_slide(hwnd: HWND) {
     let r = slid_rect(full, edge, vis);
     let t = if edge.vertical() { w } else { h };
     SetWindowPos(hwnd, null_mut(), r.left, r.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-    if vis >= t {
-        SetWindowRgn(hwnd, null_mut(), 1);
-    } else {
-        let p = visible_part(edge, w, h, vis);
-        // Die Region gehört danach dem System.
-        SetWindowRgn(hwnd, CreateRectRgn(p.left, p.top, p.right, p.bottom), 1);
+    ApplySurface(hwnd, w, h, vis);
+    if vis <= STRIP {
+        PauseBar(hwnd);
+    } else if vis >= t {
+        ResumeBar(hwnd);
     }
 }
 
@@ -3722,7 +4033,7 @@ unsafe fn popup_open() -> bool {
 
 /// Gibt es gerade einen Grund, diese Leiste zu zeigen? (Grund, Maus darauf)
 unsafe fn wants_shown(hwnd: HWND) -> (bool, bool) {
-    if IsWindowVisible(hwnd) == 0 {
+    if IsWindowVisible(hwnd) == 0 || (!crate::preferences::Get().FullscreenReveal && foreground_fullscreen(hwnd)) {
         return (false, false);
     }
     // Maus auf dem sichtbaren Teil: dem Streifen bzw. der Leiste.
@@ -3798,6 +4109,7 @@ unsafe fn autohide_left(hwnd: HWND) {
     }
     SLIDES.with(|s| {
         if let Some(sl) = s.borrow_mut().get_mut(&(hwnd as isize)) {
+            sl.EdgeEntered = None;
             if sl.show {
                 sl.last_want = Instant::now();
             }
@@ -3813,26 +4125,37 @@ unsafe fn autohide_tick(hwnd: HWND) {
         return;
     }
     let (want, cursor) = wants_shown(hwnd);
-    let animate = animations_enabled();
+    let Config = crate::preferences::Get();
+    let animate = !Config.GamingMode && Config.SlideDuration > 0 && animations_enabled();
     let was_full = fully_shown(hwnd);
-    let Some((moving, hiding, shown)) = SLIDES.with(|s| {
+    let Some((moving, hiding, shown, Delay)) = SLIDES.with(|s| {
         let mut s = s.borrow_mut();
         let sl = s.get_mut(&(hwnd as isize))?;
         let now = Instant::now();
-        if want {
+        let mut Delay = None;
+        if want && cursor && !sl.show && Config.RevealDelay > 0 {
+            let Entered = *sl.EdgeEntered.get_or_insert(now);
+            let Remaining = Config.RevealDelay as u128 - now.duration_since(Entered).as_millis().min(Config.RevealDelay as u128);
+            if Remaining > 0 {
+                Delay = Some(Remaining as u32);
+            }
+        } else {
+            sl.EdgeEntered = None;
+        }
+        if want && Delay.is_none() {
             sl.last_want = now;
             sl.show = true;
-        } else if now.duration_since(sl.last_want).as_millis() >= HIDE_DELAY_MS {
+        } else if !want && now.duration_since(sl.last_want).as_millis() >= Config.HideDelay as u128 {
             sl.show = false;
         }
         let target = if sl.show { 1.0 } else { 0.0 };
         // Aus dem Ruhezustand heraus nicht gleich den ganzen Abfrage-Abstand aufholen.
         let dt = if sl.moving { now.duration_since(sl.last_step).as_secs_f32().min(0.05) } else { FRAME_MS as f32 / 1000.0 };
         sl.last_step = now;
-        let step = if animate { dt / SLIDE_S } else { 1.0 };
+        let step = if animate { dt / (Config.SlideDuration as f32 / 1000.0) } else { 1.0 };
         sl.shown = if sl.shown < target { (sl.shown + step).min(target) } else { (sl.shown - step).max(target) };
         sl.moving = sl.shown != target;
-        Some((sl.moving, !sl.show, sl.shown))
+        Some((sl.moving, !sl.show, sl.shown, Delay))
     }) else {
         KillTimer(hwnd, TIMER_AUTOHIDE);
         return;
@@ -3854,7 +4177,7 @@ unsafe fn autohide_tick(hwnd: HWND) {
     // Maus auf der Leiste zählt nur als Wecker, wenn ihr Verlassen gemeldet
     // wird (nicht z. B. beim Ziehen von Dateien – dann weiter nachsehen).
     let tracked = cursor && with(|s| s.tracking == hwnd).unwrap_or(false);
-    let ms = autohide_interval(moving, shown, want, tracked);
+    let ms = Delay.unwrap_or_else(|| autohide_interval(moving, shown, want, tracked));
     if ms == 0 {
         KillTimer(hwnd, TIMER_AUTOHIDE);
     } else {
@@ -4096,7 +4419,7 @@ unsafe fn apply_taskbar_settings() {
 pub unsafe fn sync_monitors() {
     let mut monitors: Vec<(HMONITOR, RECT)> = crate::display::list()
         .into_iter()
-        .filter(|m| !m.primary && crate::display::wanted(m))
+        .filter(|m| !m.primary && crate::preferences::Get().ExtraMonitors && crate::display::wanted(m))
         .map(|m| (m.handle, m.rect))
         .collect();
     let existing = secondaries();
@@ -4175,14 +4498,16 @@ unsafe fn tick_secondaries() {
 unsafe fn secondaries_fullscreen() {
     let mut changed = false;
     for h in secondaries() {
-        let full = foreground_fullscreen(h);
+        let full = !crate::preferences::Get().FullscreenReveal && foreground_fullscreen(h);
         let visible = IsWindowVisible(h) != 0;
         if full && visible {
+            PauseBar(h);
             ShowWindow(h, SW_HIDE);
             SetTimer(self::hwnd(), TIMER_FULL, 1000, None);
             changed = true;
         } else if !full && !visible {
             SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            ResumeBar(h);
             changed = true;
         }
     }
@@ -4381,6 +4706,7 @@ unsafe fn render_tux(dc: HDC, dpi: u32, accent: COLORREF) -> Option<(i32, i32, H
 
 /// Uhr samt Hover-Fläche zeichnen (volles Zeichnen und Schnellweg).
 unsafe fn draw_clock(dc: HDC, r: &RECT, dpi: u32, fonts: &BarFonts, hover: f32) {
+    if r.right <= r.left || r.bottom <= r.top { return; }
     let mut st: SYSTEMTIME = zeroed();
     GetLocalTime(&mut st);
     let vertical = crate::display::edge().vertical();
@@ -4509,14 +4835,15 @@ fn setting_action(spi: u32, area: Option<&str>) -> SettingAction {
 }
 
 /// Ist nur die Uhr ungültig (Sekunden-/Minutentakt)?
-unsafe fn clock_only_update(hwnd: HWND) -> Option<RECT> {
-    let mut ur: RECT = zeroed();
-    if GetUpdateRect(hwnd, &mut ur, 0) == 0 {
+unsafe fn ElementUpdate(hwnd: HWND) -> Option<(Hit, RECT)> {
+    let mut Update: RECT = zeroed();
+    if GetUpdateRect(hwnd, &mut Update, 0) == 0 {
         return None;
     }
-    let (l, _) = current_layout(hwnd)?;
-    let c = l.clock;
-    (ur.left >= c.left && ur.right <= c.right && ur.top >= c.top && ur.bottom <= c.bottom).then_some(c)
+    let (Layout, _) = current_layout(hwnd)?;
+    [(Hit::Clock, Layout.clock), (Hit::Start, Layout.start)].into_iter().find(|(_, Rect)| {
+        Update.left >= Rect.left && Update.right <= Rect.right && Update.top >= Rect.top && Update.bottom <= Rect.bottom
+    })
 }
 
 /// Schnellweg: nur die Uhr in einen kleinen Puffer zeichnen statt der ganzen Leiste.
@@ -4530,7 +4857,7 @@ unsafe fn paint_clock_only(hwnd: HWND, c: RECT) {
     let (dpi, fonts) = bar_fonts(hwnd);
     // Der Puffer ist nur so groß wie der ungültige Bereich (die Uhr).
     paint_buffered(hwnd, |dc, _, _| {
-        fill(dc, &c, BG);
+        fill(dc, &c, crate::preferences::Get().BackgroundColor());
         draw_clock(dc, &c, dpi, &fonts, k);
     });
 }
@@ -4548,9 +4875,73 @@ struct PaintGroup {
     ind: f32,
 }
 
+fn PressScale(Press: &Option<(String, Instant)>, Id: &str) -> f32 {
+    if let Some((_, Started)) = Press.as_ref().filter(|(Pressed, _)| Pressed == Id) {
+        let Progress = (Started.elapsed().as_secs_f32() / PRESS_S).min(1.0);
+        1.0 - 0.16 * (Progress * std::f32::consts::PI).sin()
+    } else {
+        1.0
+    }
+}
+
+unsafe fn PaintStart(Dc: HDC, hwnd: HWND, Start: RECT, dpi: u32, Hover: f32, Press: &Option<(String, Instant)>, Config: &crate::preferences::Config) {
+    if Hover > 0.01 {
+        round(Dc, &Start, mix(Config.BackgroundColor(), HOVER, Hover), px(dpi, 6));
+    }
+    let Hovered = with(|State| State.hover_hwnd == hwnd && State.hover == Hit::Start).unwrap_or(false);
+    let Pressed = Hovered && GetKeyState(VK_LBUTTON as i32) < 0;
+    let Animated = !Config.GamingMode && (Config.AnimateHover || Config.AnimatePress) && animations_enabled();
+    let HoverScale = if Animated && Config.AnimateHover { 1.0 + Hover * 0.16 } else { 1.0 };
+    let Click = if Animated && Config.AnimatePress { PressScale(Press, "start") } else { 1.0 };
+    let Size = ((px(dpi, Config.StartIcon) as f32 * HoverScale * Click).round() as i32)
+        .min((Start.right - Start.left).min(Start.bottom - Start.top) - 2 * px(dpi, Config.StartPadding));
+    if Size >= 4 {
+        let Rect = IconRect(Start, Size);
+        let Path = if Pressed && !Config.PressedIcon.is_empty() {
+            &Config.PressedIcon
+        } else if Hovered && !Config.HoverIcon.is_empty() {
+            &Config.HoverIcon
+        } else {
+            &Config.NormalIcon
+        };
+        let (Drawn, Due) = crate::start_icon::Draw(Dc, Path, Rect, fully_shown(hwnd) && Config.AnimatedIcons && !Config.GamingMode);
+        if !Drawn {
+            draw_logo(Dc, &Rect, (Size * 96 / 20) as u32);
+        }
+        if let Some(Due) = Due {
+            SetTimer(hwnd, TIMER_START_ICON, Due, None);
+        } else {
+            KillTimer(hwnd, TIMER_START_ICON);
+        }
+    } else {
+        KillTimer(hwnd, TIMER_START_ICON);
+    }
+}
+
+unsafe fn PaintStartOnly(hwnd: HWND, Start: RECT) {
+    let Dpi = bar_dpi(hwnd);
+    let Config = crate::preferences::Get();
+    let (Hover, Press) = with(|State| {
+        let Hover = if State.hover_hwnd == hwnd { State.anim.hover.get("start").copied().unwrap_or(0.0) } else { 0.0 };
+        (Hover, State.anim.press.clone())
+    }).unwrap_or_default();
+    paint_buffered(hwnd, |Dc, _, _| {
+        fill(Dc, &Start, Config.BackgroundColor());
+        PaintStart(Dc, hwnd, Start, Dpi, Hover, &Press, &Config);
+    });
+}
+
 unsafe fn paint(hwnd: HWND) {
-    if let Some(c) = clock_only_update(hwnd) {
-        paint_clock_only(hwnd, c);
+    if SLIDES.with(|Slides| Slides.borrow().get(&(hwnd as isize)).is_some_and(|Slide| Slide.shown == 0.0)) {
+        paint_buffered(hwnd, |Dc, W, H| fill(Dc, &RECT { left: 0, top: 0, right: W, bottom: H }, crate::preferences::Get().BackgroundColor()));
+        return;
+    }
+    if let Some((Target, Rect)) = ElementUpdate(hwnd) {
+        if Target == Hit::Clock {
+            paint_clock_only(hwnd, Rect);
+        } else {
+            PaintStartOnly(hwnd, Rect);
+        }
         return;
     }
     // Nur die Werte, die dieses Bild braucht – nicht den ganzen Animationszustand.
@@ -4584,8 +4975,10 @@ unsafe fn paint(hwnd: HWND) {
     };
     let (dpi, fonts) = bar_fonts(hwnd);
     let (font, icons) = (fonts.text, fonts.icons);
-    let m = metrics(bar_size());
-    let slide = animates_positions(hwnd);
+    let Config = crate::preferences::Get();
+    let Background = Config.BackgroundColor();
+    let m = Geometry::From(&Config).Metrics(bar_size());
+    let slide = animates_positions(hwnd) && !Config.GamingMode;
     let edge = crate::display::edge();
     let vertical = edge.vertical();
     let hv = |id: &str| hover.iter().find(|(k, _)| k == id).map_or(0.0, |(_, v)| *v);
@@ -4599,19 +4992,20 @@ unsafe fn paint(hwnd: HWND) {
     let mono_on = settings.mono_tray;
     paint_buffered(hwnd, |dc, w, h| {
         let rc = RECT { left: 0, top: 0, right: w, bottom: h };
-        fill(dc, &rc, BG);
+        fill(dc, &rc, Background);
         // Trennlinie an der Kante zum Bildschirm (unten: oben, seitlich: innen).
-        fill(dc, &inner_edge(edge, w, h, px(dpi, 1).max(1)), BORDER);
+        if !Config.Floating {
+            fill(dc, &inner_edge(edge, w, h, px(dpi, 1).max(1)), BORDER);
+        }
 
         let battery = status.as_ref().and_then(|s| s.battery);
         let radius = px(dpi, 6);
         let hover_bg = |dc: HDC, r: &RECT, k: f32| {
             if k > 0.01 {
-                round(dc, r, mix(BG, HOVER, k), radius);
+                round(dc, r, mix(Background, HOVER, k), radius);
             }
         };
-        hover_bg(dc, &l.start, hv("start"));
-        draw_logo(dc, &l.start, dpi);
+        PaintStart(dc, hwnd, l.start, dpi, hv("start"), &press_anim, &Config);
 
         // Suche (Symbol, Suchfeld oder Symbol mit Beschriftung) und Aufgabenansicht.
         if l.search.right > l.search.left {
@@ -4661,16 +5055,13 @@ unsafe fn paint(hwnd: HWND) {
             }
             // Einblenden (wächst aus 55 %) und Feder beim Klick.
             let appear = anim::ease_out(*anim_appear);
-            let press = match &press_anim {
-                Some((pid, t0)) if pid == id => {
-                    let p = (t0.elapsed().as_secs_f32() / PRESS_S).min(1.0);
-                    1.0 - 0.16 * (p * std::f32::consts::PI).sin()
-                }
-                _ => 1.0,
-            };
+            let press = PressScale(&press_anim, id);
             // Große Symbole in schmal gewordenen Buttons (viele Apps) nicht überstehen lassen.
             let is = is.min((r.right - r.left).min(r.bottom - r.top) - px(dpi, 8));
-            let size = ((is as f32) * (0.55 + 0.45 * appear) * press).round() as i32;
+            let Magnify = if Config.GamingMode { 1.0 } else { 1.0 + hv(id) * Config.Magnification as f32 / 100.0 };
+            let MaxSize = (r.right - r.left).min(r.bottom - r.top - px(dpi, 4));
+            let SizeScale = if Config.GamingMode { 1.0 } else { (0.55 + 0.45 * appear) * press };
+            let size = (is as f32 * SizeScale * Magnify).round().min(MaxSize as f32) as i32;
             if size > 2 {
                 let cx = (r.left + r.right) / 2;
                 let cy = (r.top + r.bottom) / 2 - px(dpi, 2);
@@ -4698,7 +5089,7 @@ unsafe fn paint(hwnd: HWND) {
                     let bar = if p.state & TBPF_INDETERMINATE != 0 {
                         // Wanderndes Stück für "unbestimmt".
                         let seg = tw * 3 / 10;
-                        let x = ((t * 0.8).fract() * (tw + seg) as f32) as i32 - seg;
+                        let x = if Config.GamingMode { (tw - seg) / 2 } else { ((t * 0.8).fract() * (tw + seg) as f32) as i32 - seg };
                         RECT { left: track.left + x.max(0), right: track.left + (x + seg).min(tw), ..track }
                     } else {
                         RECT { right: track.left + (tw as i64 * p.value as i64 / PROGRESS_MAX as i64) as i32, ..track }
@@ -4958,7 +5349,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         // Dateien über einer App verweilt: deren Fenster holen.
         WM_TIMER if dragdrop::on_timer(hwnd, wp) => 0,
+        WM_TIMER if wp == TIMER_FOREGROUND_LOCATION => {
+            KillTimer(hwnd, TIMER_FOREGROUND_LOCATION);
+            fullscreen_marks_changed();
+            0
+        }
+        WM_TIMER if wp == TIMER_START_ICON => {
+            KillTimer(hwnd, TIMER_START_ICON);
+            if fully_shown(hwnd) && IsWindowVisible(hwnd) != 0 {
+                if let Some(Rect) = rect_of(hwnd, Hit::Start) {
+                    InvalidateRect(hwnd, &Rect, 0);
+                }
+            }
+            0
+        }
         WM_TIMER if wp == TIMER_ANIM => {
+            if !fully_shown(hwnd) || IsWindowVisible(hwnd) == 0 || crate::preferences::Get().GamingMode {
+                KillTimer(hwnd, TIMER_ANIM);
+                return 0;
+            }
             let (moving, pulsing) = step_anim(hwnd);
             let was_pulsing = PULSING.with(|p| p.replace(!pulsing.is_empty()));
             if !moving && pulsing.is_empty() {
@@ -5095,10 +5504,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER if wp == TIMER_TICK => {
             prof(5);
             // Uhr: genau zum nächsten Minuten- bzw. Sekundenwechsel.
-            if let Some((l, _)) = current_layout(hwnd) {
-                InvalidateRect(hwnd, &l.clock, 0);
+            if fully_shown(hwnd) && IsWindowVisible(hwnd) != 0 {
+                if let Some((l, _)) = current_layout(hwnd) {
+                    InvalidateRect(hwnd, &l.clock, 0);
+                }
+                schedule_clock(hwnd);
+            } else {
+                KillTimer(hwnd, TIMER_TICK);
             }
-            schedule_clock(hwnd);
             0
         }
         // Systemzeit oder Zeitzone geändert: Uhr sofort neu, Takt neu ausrichten.
@@ -5124,6 +5537,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_TIMER if wp == TIMER_CPU => {
+            if !CpuEnabled() || !fully_shown(hwnd) || IsWindowVisible(hwnd) == 0 { return 0; }
             // CPU-Balken: messen ist billig, neu zeichnen nur bei sichtbarer Änderung.
             let before = with(|s| s.cpu).unwrap_or(0.0);
             measure_load();
@@ -5149,6 +5563,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER if wp == TIMER_REHIDE => {
             KillTimer(hwnd, TIMER_REHIDE);
             crate::shell::ensure_hidden();
+            if !autohide_on() {
+                for Bar in all_bars() {
+                    if !Bar.is_null() && !docked_correctly(Bar) {
+                        set_pos(Bar);
+                    }
+                }
+            }
             // Nach einem Neustart von Explorer haben sich die Tray-Programme
             // womöglich bei Explorers (jetzt versteckter) Leiste angemeldet:
             // einmal zu uns holen. Die eigene Meldung löst keine Übernahme aus.
@@ -5205,6 +5626,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             tray::tick();
             crate::shell::ensure_hidden();
             manual_edits();
+            ApplyPreferences();
             // Position oder automatisches Ausblenden in Windows geändert, ohne
             // dass eine Meldung kam?
             let moved = crate::display::reload();
@@ -5226,6 +5648,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             sync_glow(hwnd);
             dump_profile();
+            0
+        }
+        crate::preferences::WM_PREFERENCES => {
+            ApplyPreferences();
+            0
+        }
+        crate::switcher::WM_SWITCHER => {
+            crate::switcher::Command(wp);
             0
         }
         WM_BAR_SETTINGS => {
@@ -5310,7 +5740,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_BAR_EVENT => {
             prof(1);
             match wp as u32 {
+                EVENT_OBJECT_LOCATIONCHANGE => {
+                    SetTimer(hwnd, TIMER_FOREGROUND_LOCATION, 80, None);
+                }
                 EVENT_SYSTEM_FOREGROUND => {
+                    WatchForegroundLocation();
+                    SetTimer(hwnd, TIMER_FOREGROUND_LOCATION, 160, None);
                     update_kbd(hwnd, false);
                     update_fullscreen(hwnd);
                     ensure_work_area(hwnd);
@@ -5330,7 +5765,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEMOVE => {
             // Maus auf dem Streifen einer ausgeblendeten Leiste: sofort einblenden.
             if autohide_on() && !fully_shown(hwnd) {
-                autohide_tick(hwnd);
+                let Wake = SLIDES.with(|Slides| Slides.borrow().get(&(hwnd as isize))
+                    .is_some_and(|Slide| !Slide.moving && Slide.EdgeEntered.is_none()));
+                if Wake {
+                    autohide_tick(hwnd);
+                }
+                if with(|State| std::mem::replace(&mut State.tracking, hwnd) != hwnd).unwrap_or(false) {
+                    let mut Track = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut Track);
+                }
+                return 0;
             }
             let (x, y) = xy(lp);
             if drag_move(hwnd, x, y) {
@@ -5415,6 +5861,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 with(|s| s.drag = s.groups.get(i).map(|g| Drag { slot: g.slot.clone(), start: pos, pos, active: false }));
                 SetCapture(hwnd);
             }
+            if msg == WM_LBUTTONDOWN && hit == Hit::Start {
+                let Config = crate::preferences::Get();
+                if Config.AnimatePress && !Config.GamingMode && animations_enabled() {
+                    with(|State| State.anim.press = Some(("start".into(), Instant::now())));
+                    kick(hwnd);
+                }
+                InvalidateRect(hwnd, null(), 0);
+            }
             if msg == WM_LBUTTONDOWN && matches!(hit, Hit::Task(_)) {
                 with(|s| s.anim.press = hit_id(hit, &s.groups).map(|id| (id, Instant::now())));
                 kick(hwnd);
@@ -5438,7 +5892,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         tray::toggle_overflow(element_anchor(hwnd, r), bar_dpi(hwnd));
                     }
                 }
-                Hit::Start => crate::start::toggle(false),
+                Hit::Start => {
+                    InvalidateRect(hwnd, null(), 0);
+                    StartClick();
+                }
                 Hit::Clock => crate::calendar::toggle(),
                 Hit::Status => crate::quick::toggle(),
                 Hit::Kbd => kbd_menu(hwnd),
@@ -5745,7 +6202,7 @@ pub unsafe fn create(inst: HINSTANCE) -> HWND {
     let notify = windows_sys::Win32::System::Power::RegisterPowerSettingNotification(hwnd as _, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
     DISPLAY_NOTIFY.store(notify as *mut c_void, Ordering::Relaxed);
     schedule_clock(hwnd);
-    SetTimer(hwnd, TIMER_CPU, 2000, None);
+    SyncCpuTimer();
     SetTimer(hwnd, TIMER_SLOW, 30_000, None);
     status::watch(hwnd);
     install_win_events();
@@ -5754,6 +6211,8 @@ pub unsafe fn create(inst: HINSTANCE) -> HWND {
     // Dateien auf App-Buttons ziehen (OLE).
     dragdrop::register(hwnd);
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    SyncCpuTimer();
+    update_fullscreen(hwnd);
     // set_pos lief noch unsichtbar – jetzt den Arbeitsbereich prüfen.
     ensure_work_area(hwnd);
     // Hervorhebung vor dem Anmelden der Icons kennen – sonst landen alle erst
@@ -5765,6 +6224,7 @@ pub unsafe fn create(inst: HINSTANCE) -> HWND {
         PostMessageW(tray_target as HWND, WM_BAR_TRAYPREFS, 0, 0);
     });
     sync_monitors();
+    fullscreen_marks_changed();
     // Taskleisten-Einstellungen sofort übernehmen, auch ohne WM_SETTINGCHANGE.
     let settings_target = hwnd as isize;
     crate::display::watch(move || {
@@ -5940,7 +6400,7 @@ mod tests {
                         for n_tray in [0, 4, 12] {
                             for (primary, usage, align_left, hidden_tray) in [(true, true, false, true), (true, false, true, false), (true, true, true, false), (false, false, false, false), (false, false, true, false)] {
                                 let clock_w = [clock_fallback_w(&m), 116 * m.font / 12, 44][n_tasks % 3];
-                                let i = LayoutInput { width, vertical: false, length: px(dpi, m.bar_h), dpi, n_tasks, n_tray, hidden_tray, battery: true, kbd: (n_tasks + n_tray) % 3 != 0, primary, usage, align_left, size, desktop_corner: n_tray != 4, search: (n_tasks % 4) as u32, task_view: n_tray % 2 == 0, clock_w };
+                                let i = LayoutInput { Geometry: Geometry::default(), width, vertical: false, length: px(dpi, m.bar_h), dpi, n_tasks, n_tray, hidden_tray, battery: true, kbd: (n_tasks + n_tray) % 3 != 0, primary, usage, align_left, size, desktop_corner: n_tray != 4, search: (n_tasks % 4) as u32, task_view: n_tray % 2 == 0, clock_w };
                                 let l = layout(&i);
                                 let ctx = format!("w={width} dpi={dpi} size={size:?} tasks={n_tasks} tray={n_tray} primary={primary} usage={usage} left={align_left}");
                                 let mut all: Vec<(&str, RECT)> = vec![("start", l.start), ("kbd", l.kbd), ("status", l.status), ("clock", l.clock), ("taskmgr", l.taskmgr)];
@@ -6069,12 +6529,12 @@ mod tests {
                     assert!(l.status.right <= l.clock.left);
                 }
             }
-            let tight = layout(&LayoutInput { width: 720, clock_w: wide, n_tasks: 3, usage: true, n_tray: 0, ..kbd_input(192, size) });
+            let tight = layout(&LayoutInput { Geometry: Geometry { TaskManager: true, Pad: 12, ..Geometry::default() }, width: 690, clock_w: wide, n_tasks: 3, usage: true, n_tray: 0, ..kbd_input(192, size) });
             // Standardmaß der Größe; große Leisten weichen dort ganz auf "Normal" aus.
             let w = tight.clock.right - tight.clock.left;
             assert!(w == px(192, clock_fallback_w(&metrics(size))) || w == px(192, CLOCK_W), "{size:?}: {w}");
             // Schmale Uhr ("nur Uhrzeit") bleibt schmal, auch wenn es eng wird.
-            let narrow = layout(&LayoutInput { width: 720, clock_w: 40, n_tasks: 3, usage: true, n_tray: 0, ..kbd_input(192, size) });
+            let narrow = layout(&LayoutInput { Geometry: Geometry::default(), width: 720, clock_w: 40, n_tasks: 3, usage: true, n_tray: 0, ..kbd_input(192, size) });
             assert_eq!(narrow.clock.right - narrow.clock.left, px(192, 40));
         }
     }
@@ -6141,7 +6601,7 @@ mod tests {
 
     fn kbd_input(dpi: u32, size: BarSize) -> LayoutInput {
         let length = px(dpi, metrics(size).bar_h);
-        LayoutInput { width: 1920, vertical: false, length, dpi, n_tasks: 6, n_tray: 4, hidden_tray: true, battery: true, kbd: true, primary: true, usage: false, align_left: false, size, desktop_corner: true, search: 1, task_view: true, clock_w: clock_fallback_w(&metrics(size)) }
+        LayoutInput { Geometry: Geometry::default(), width: 1920, vertical: false, length, dpi, n_tasks: 6, n_tray: 4, hidden_tray: true, battery: true, kbd: true, primary: true, usage: false, align_left: false, size, desktop_corner: true, search: 1, task_view: true, clock_w: clock_fallback_w(&metrics(size)) }
     }
 }
 
@@ -6154,7 +6614,7 @@ mod vertical_tests {
     #[test]
     fn drag_reorders_along_bar() {
         let dpi = 96;
-        let i = LayoutInput { width: px(dpi, BAR_W_V), vertical: true, length: 1080, dpi, n_tasks: 4, n_tray: 0, hidden_tray: false, battery: true, kbd: false, primary: false, usage: false, align_left: true, size: BarSize::Normal, desktop_corner: true, search: 0, task_view: false, clock_w: CLOCK_W };
+        let i = LayoutInput { Geometry: Geometry::default(), width: px(dpi, BAR_W_V), vertical: true, length: 1080, dpi, n_tasks: 4, n_tray: 0, hidden_tray: false, battery: true, kbd: false, primary: false, usage: false, align_left: true, size: BarSize::Normal, desktop_corner: true, search: 0, task_view: false, clock_w: CLOCK_W };
         let l = layout(&i);
         assert_eq!(l.tasks.len(), 4);
         let t = &l.tasks;
@@ -6214,7 +6674,7 @@ mod vertical_tests {
                     for n_tasks in [0, 5, 12, 25, 40] {
                         for n_tray in [0, 3, 10] {
                             for (primary, align_left, hidden_tray) in [(true, false, true), (true, true, false), (false, false, false)] {
-                                let i = LayoutInput { width, vertical: true, length, dpi, n_tasks, n_tray, hidden_tray, battery: true, kbd: (n_tasks + n_tray) % 3 != 0, primary, usage: true, align_left, size, desktop_corner: n_tray != 3, search: (n_tasks % 4) as u32, task_view: n_tray % 2 == 0, clock_w: if n_tasks % 2 == 0 { CLOCK_W } else { 116 } };
+                                let i = LayoutInput { Geometry: Geometry::default(), width, vertical: true, length, dpi, n_tasks, n_tray, hidden_tray, battery: true, kbd: (n_tasks + n_tray) % 3 != 0, primary, usage: true, align_left, size, desktop_corner: n_tray != 3, search: (n_tasks % 4) as u32, task_view: n_tray % 2 == 0, clock_w: if n_tasks % 2 == 0 { CLOCK_W } else { 116 } };
                                 let l = layout(&i);
                                 let ctx = format!("len={length} dpi={dpi} size={size:?} tasks={n_tasks} tray={n_tray} primary={primary} top={align_left}");
                                 let mut all: Vec<(&str, RECT)> = vec![("start", l.start), ("kbd", l.kbd), ("status", l.status), ("clock", l.clock), ("taskmgr", l.taskmgr), ("desktop", l.desktop)];
@@ -6446,7 +6906,7 @@ mod render {
                     small: font_face(dpi, m.font - 2, FW_NORMAL, face),
                 };
                 let text_w = clockfmt::width(&spec, &clockfmt::Font { face, size: m.font, bold }, dpi);
-                let i = LayoutInput { width: w, vertical: false, length: px(dpi, m.bar_h), dpi, n_tasks: 2, n_tray: 3, hidden_tray: true, battery: true, kbd: true, primary: true, usage: false, align_left: true, size, desktop_corner: corner, search: 0, task_view: false, clock_w: text_w + 2 * CLOCK_PAD };
+                let i = LayoutInput { Geometry: Geometry::default(), width: w, vertical: false, length: px(dpi, m.bar_h), dpi, n_tasks: 2, n_tray: 3, hidden_tray: true, battery: true, kbd: true, primary: true, usage: false, align_left: true, size, desktop_corner: corner, search: 0, task_view: false, clock_w: text_w + 2 * CLOCK_PAD };
                 let l = layout(&i);
                 // Leiste in einen eigenen Puffer zeichnen, dann an ihre Stelle kopieren.
                 let bh = i.length;
