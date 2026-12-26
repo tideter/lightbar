@@ -15,6 +15,7 @@ use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, GetObjectW, BITMAP, HBITMAP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO, SW_SHOWNORMAL};
+use std::path::{Path, PathBuf};
 
 use crate::util::shell_open;
 
@@ -60,37 +61,71 @@ pub fn enumerate_ids() -> Vec<(String, String)> {
     out
 }
 
-unsafe fn AdditionalShortcuts(mut Known: std::collections::HashSet<String>) -> Vec<(String, String)> {
-    use std::path::PathBuf;
+unsafe fn ShortcutPaths() -> Vec<(String, PathBuf)> {
     use windows::Win32::Foundation::HANDLE;
     let mut Directories = Vec::new();
-    for Folder in [FOLDERID_Programs, FOLDERID_CommonPrograms] {
+    for (Folder, Recursive) in [(FOLDERID_Desktop, false), (FOLDERID_CommonPrograms, true), (FOLDERID_Programs, true)] {
         if let Ok(Path) = SHGetKnownFolderPath(&Folder, KF_FLAG_DONT_VERIFY, HANDLE::default()) {
             let Directory = Path.to_string().ok();
             CoTaskMemFree(Some(Path.0.cast()));
-            if let Some(Directory) = Directory { Directories.push(PathBuf::from(Directory)); }
+            if let Some(Directory) = Directory { Directories.push((PathBuf::from(Directory), Recursive)); }
         }
     }
     let mut Output = Vec::new();
     let mut Remaining = 2048usize;
-    while let Some(Directory) = Directories.pop() {
+    while let Some((Directory, Recursive)) = Directories.pop() {
         let Ok(Entries) = std::fs::read_dir(Directory) else { continue };
         for Entry in Entries.flatten() {
             if Remaining == 0 { return Output }
             Remaining -= 1;
             let Ok(Kind) = Entry.file_type() else { continue };
             let Path = Entry.path();
-            if Kind.is_dir() {
-                Directories.push(Path);
+            if Kind.is_dir() && Recursive {
+                Directories.push((Path, Recursive));
             } else if Kind.is_file() && Path.extension().is_some_and(|Ext| Ext.eq_ignore_ascii_case("lnk")) {
-                let Some(Name) = Path.file_stem().and_then(|Name| Name.to_str()) else { continue };
-                if Known.insert(Name.to_lowercase()) {
-                    Output.push((Name.into(), Path.to_string_lossy().into_owned()));
+                if !Recursive && !ShortcutExe(&Path).is_some_and(|Target| Path::new(&Target).is_file()) {
+                    continue;
                 }
+                let Some(Name) = Path.file_stem().and_then(|Name| Name.to_str()) else { continue };
+                Output.push((Name.into(), Path));
             }
         }
     }
     Output
+}
+
+unsafe fn AdditionalShortcuts(mut Known: std::collections::HashSet<String>) -> Vec<(String, String)> {
+    ShortcutPaths().into_iter().filter_map(|(Name, Path)| {
+        Known.insert(Name.to_lowercase()).then(|| (Name, Path.to_string_lossy().into_owned()))
+    }).collect()
+}
+
+unsafe fn LinkExe(Item: &IShellItem) -> Option<String> {
+    let Properties: IShellItem2 = Item.cast().ok()?;
+    let Value = Properties.GetString(&PKEY_Link_TargetParsingPath).ok()?;
+    let Text = Value.to_string().ok();
+    CoTaskMemFree(Some(Value.0 as _));
+    Text.filter(|Text| IsExe(Text))
+}
+
+fn IsExe(Text: &str) -> bool {
+    let Path = Path::new(Text);
+    Path.is_absolute() && Path.extension().is_some_and(|Ext| Ext.eq_ignore_ascii_case("exe"))
+}
+
+unsafe fn ShortcutExe(Path: &Path) -> Option<String> {
+    let Item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(Path.as_os_str()), None::<&IBindCtx>).ok()?;
+    LinkExe(&Item)
+}
+
+unsafe fn RegisteredShortcut(Parsing: &str) -> Option<PathBuf> {
+    let Item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(Parsing), None::<&IBindCtx>).ok()?;
+    let Target = LinkExe(&Item)?;
+    let Name = display(&Item, SIGDN_NORMALDISPLAY)?;
+    ShortcutPaths().into_iter().find_map(|(Label, Path)| {
+        (Label.eq_ignore_ascii_case(&Name) && ShortcutExe(&Path).is_some_and(|Exe| Exe.eq_ignore_ascii_case(&Target)))
+            .then_some(Path)
+    })
 }
 
 /// Suchbarer Kern einer App-Kennung, klein geschrieben: bei Store-Apps der
@@ -157,26 +192,28 @@ pub fn FromPin(Id: &str) -> Option<App> {
 }
 
 pub fn launch(id: &str) {
-    let Path = std::path::Path::new(id);
-    if Path.is_absolute() && Path.extension().is_some_and(|Ext| Ext.eq_ignore_ascii_case("lnk")) {
-        unsafe { shell_open(id, "", SW_SHOWNORMAL) }
-        return;
+    unsafe {
+        let Path = Path::new(id);
+        if IsExe(id) || (Path.is_absolute() && Path.extension().is_some_and(|Ext| Ext.eq_ignore_ascii_case("lnk"))) {
+            shell_open(id, "", SW_SHOWNORMAL);
+            return;
+        }
+        let Parsing = format!("shell:AppsFolder\\{id}");
+        if let Some(Shortcut) = RegisteredShortcut(&Parsing) {
+            shell_open(&Shortcut.to_string_lossy(), "", SW_SHOWNORMAL);
+        } else {
+            shell_open("explorer.exe", &Parsing, SW_SHOWNORMAL);
+        }
     }
-    unsafe { shell_open("explorer.exe", &format!("shell:AppsFolder\\{id}"), SW_SHOWNORMAL) }
 }
 
 /// exe hinter einer Desktop-App (für Anheften, Admin-Start, Speicherort).
 /// Store-Apps haben keine.
 pub unsafe fn target_path(app: &App) -> Option<String> {
-    let is_exe = |s: &String| s.to_lowercase().ends_with(".exe") && s.contains(":\\");
-    if is_exe(&app.id) {
+    if IsExe(&app.id) {
         return Some(app.id.clone());
     }
-    let item: IShellItem2 = app.item.cast().ok()?;
-    let p = item.GetString(&PKEY_Link_TargetParsingPath).ok()?;
-    let s = p.to_string().ok();
-    CoTaskMemFree(Some(p.0 as _));
-    s.filter(is_exe)
+    LinkExe(&app.item)
 }
 
 /// Dateien und Ordner aus dem Windows-Suchindex – derselbe Weg wie die

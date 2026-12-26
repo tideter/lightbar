@@ -477,13 +477,16 @@ pub unsafe fn shell_exec(verb: &str, target: &str, args: &str) -> bool {
 }
 
 unsafe fn shell_exec_show(verb: &str, target: &str, args: &str, show: i32) -> bool {
+    let Path = std::path::Path::new(target);
+    let Directory = (Path.is_absolute() && Path.extension().is_some_and(|Ext| Ext.eq_ignore_ascii_case("exe")))
+        .then(|| Path.parent()).flatten().map(|Parent| w16(&Parent.to_string_lossy()));
     let (t, a, v) = (w16(target), w16(args), w16(verb));
     let r = ShellExecuteW(
         null_mut(),
         v.as_ptr(),
         t.as_ptr(),
         if args.is_empty() { std::ptr::null() } else { a.as_ptr() },
-        std::ptr::null(),
+        Directory.as_ref().map_or(std::ptr::null(), |Directory| Directory.as_ptr()),
         show,
     );
     r as isize > 32

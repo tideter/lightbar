@@ -8,6 +8,7 @@ using System.Runtime.InteropServices;
 public static class LightbarTest {
     [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)] public struct Point { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] public struct MonitorInfo { public int Size; public Rect Monitor, Work; public uint Flags; }
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string name);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string name);
     public static IntPtr FindByClass(string cls) { return FindWindow(cls, null); }
@@ -36,6 +37,14 @@ public static class LightbarTest {
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern IntPtr MonitorFromPoint(Point point, uint flags);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
+    public static Rect WorkArea(int x, int y) {
+        var info = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
+        if (!GetMonitorInfo(MonitorFromPoint(new Point { X = x, Y = y }, 2), ref info))
+            throw new InvalidOperationException("Could not read the monitor work area.");
+        return info.Work;
+    }
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hwnd);
@@ -205,6 +214,23 @@ function Icon-Hash($Slot) {
     }
 }
 
+function App-Slots($BarUi) {
+    $BarUi.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition) |
+        Where-Object { $_.Current.AutomationId -like 'app:*' } |
+        ForEach-Object { $_.Current.BoundingRectangle } | Sort-Object Left
+}
+
+function Hover-App([IntPtr]$Bar, [int]$X, [int]$Y) {
+    $Rect = Bounds $Bar
+    $null = [LightbarTest]::SetCursorPos($X, $Y)
+    $Point = New-Object LightbarTest+Point
+    $Point.X = $X
+    $Point.Y = $Y
+    Wait-Until 'app slot receives the pointer' { [LightbarTest]::WindowFromPoint($Point) -eq $Bar }
+    $Local = [IntPtr]((($Y - $Rect.Top) -shl 16) -bor ($X - $Rect.Left))
+    $null = [LightbarTest]::PostMessage($Bar, 0x0200, $Zero, $Local)
+}
+
 $Executable = (Resolve-Path (Join-Path $Release 'lightbar.exe')).Path
 $Settings = (Resolve-Path (Join-Path $Release 'lightbar-settings.exe')).Path
 $Previous = @(Get-CimInstance Win32_Process -Filter "Name='lightbar.exe'" | Where-Object { $_.CommandLine -notmatch ' --watchdog ' })
@@ -321,9 +347,7 @@ try {
     Pass 'Native settings autosave, live apply, reopening, individual reset and process exit'
 
     $BarUi = [System.Windows.Automation.AutomationElement]::FromHandle($Bar)
-    $Slots = @($BarUi.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition) |
-        Where-Object { $_.Current.AutomationId -like 'app:*' } |
-        ForEach-Object { $_.Current.BoundingRectangle } | Sort-Object Left)
+    $Slots = @(App-Slots $BarUi)
     if ($Slots.Count -ge 3) {
         $Preferences.Magnification = 70
         $Preferences.Thumbnails = $false
@@ -331,22 +355,25 @@ try {
         $null = [LightbarTest]::SetCursorPos($Primary.Left + 200, $Primary.Top + 150)
         Write-Preferences $Preferences
         Start-Sleep -Milliseconds 250
-        $Slots = @($BarUi.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition) |
-            Where-Object { $_.Current.AutomationId -like 'app:*' } |
-            ForEach-Object { $_.Current.BoundingRectangle } | Sort-Object Left)
+        $Slots = @(App-Slots $BarUi)
         $LeftBefore = Icon-Hash $Slots[0]
         $RightBefore = Icon-Hash $Slots[2]
-        $null = [LightbarTest]::SetCursorPos([int]($Slots[1].Left + $Slots[1].Width / 2), [int]($Slots[1].Top + $Slots[1].Height / 2))
+        $HoverX = [int]($Slots[1].Left + $Slots[1].Width / 2)
+        $HoverY = [int]($Slots[1].Top + $Slots[1].Height / 2)
         [int]$Animations = 1
         $null = [LightbarTest]::SystemParametersInfo(0x1042, 0, [ref]$Animations, 0)
         $Samples = [Collections.Generic.HashSet[uint32]]::new()
-        $Timer = [Diagnostics.Stopwatch]::StartNew()
-        while ($Timer.ElapsedMilliseconds -lt 750) {
-            $null = $Samples.Add((Icon-Hash $Slots[0]))
-            Start-Sleep -Milliseconds 13
+        for ($Attempt = 0; $Attempt -lt 2; $Attempt++) {
+            Hover-App $Bar $HoverX $HoverY
+            $Timer = [Diagnostics.Stopwatch]::StartNew()
+            while ($Timer.ElapsedMilliseconds -lt 430) {
+                $null = $Samples.Add((Icon-Hash $Slots[0]))
+                Start-Sleep -Milliseconds 13
+            }
+            $LeftChanged = (Icon-Hash $Slots[0]) -ne $LeftBefore
+            $RightChanged = (Icon-Hash $Slots[2]) -ne $RightBefore
+            if ($LeftChanged -and $RightChanged) { break }
         }
-        $LeftChanged = (Icon-Hash $Slots[0]) -ne $LeftBefore
-        $RightChanged = (Icon-Hash $Slots[2]) -ne $RightBefore
         if (($Animations -ne 0 -and $Samples.Count -lt 3) -or !$LeftChanged -or !$RightChanged) {
             throw "Unexpected dock hover frames. Windows animations $Animations, frames $($Samples.Count), left changed $LeftChanged, right changed $RightChanged."
         }
@@ -362,8 +389,12 @@ try {
         }
         $SelectedSettled = Icon-Hash $Slots[1]
         $RightSettled = Icon-Hash $Slots[2]
+        $Spread = @(App-Slots $BarUi)
+        if ($Spread[0].Left -ge $Slots[0].Left -or $Spread[2].Left -le $Slots[2].Left -or $Spread[1].Left -ne $Slots[1].Left) {
+            throw 'The neighboring buttons did not move outward from a stationary selected button.'
+        }
         foreach ($Offset in @(4, ([int]$Slots[1].Width - 4))) {
-            $null = [LightbarTest]::SetCursorPos([int]$Slots[1].Left + $Offset, [int]($Slots[1].Top + $Slots[1].Height / 2))
+            Hover-App $Bar ([int]$Slots[1].Left + $Offset) ([int]($Slots[1].Top + $Slots[1].Height / 2))
             Start-Sleep -Milliseconds 220
             if ((Icon-Hash $Slots[0]) -ne $LeftSettled -or (Icon-Hash $Slots[1]) -ne $SelectedSettled -or (Icon-Hash $Slots[2]) -ne $RightSettled) {
                 throw 'Moving within the selected icon changed the dock magnification.'
@@ -371,7 +402,12 @@ try {
         }
         Pass 'Dock magnification stays anchored while the pointer moves within the selected app'
         $null = [LightbarTest]::SetCursorPos($Primary.Left + 200, $Primary.Top + 150)
-        Wait-Until 'neighbor icons return to normal size' { (Icon-Hash $Slots[0]) -eq $LeftBefore -and (Icon-Hash $Slots[2]) -eq $RightBefore }
+        Wait-Until 'neighbor icons return to their normal size and position' {
+            $Restored = @(App-Slots $BarUi)
+            $Restored[0].Left -eq $Slots[0].Left -and $Restored[2].Left -eq $Slots[2].Left -and
+                (Icon-Hash $Slots[0]) -eq $LeftBefore -and (Icon-Hash $Slots[2]) -eq $RightBefore
+        }
+        Pass 'Dock neighbors spread outward and return to their original positions'
         if ($Animations -ne 0) {
             Pass "Dock hover animates adjacent icons on both sides ($($Samples.Count) distinct samples) and returns them to normal"
         } else {
@@ -392,7 +428,10 @@ try {
     Start-Sleep -Milliseconds 70
     if ((Bounds $Bar).Top -lt $Primary.Bottom - 2) { throw 'Bar revealed before configured delay' }
     Wait-Until 'screen-edge reveal' { (Bounds $Bar).Top -lt $Primary.Bottom - 35 }
+    Wait-Until 'edge reveal animation completes' { (Bounds $Bar).Bottom -eq $Primary.Bottom }
     Wait-Until 'rounded floating region' { (Region $Bar).Left -gt 0 }
+    Hover-App $Bar ($Primary.Left + 200) ($Primary.Bottom - 20)
+    Start-Sleep -Milliseconds 60
     $null = [LightbarTest]::SetCursorPos(($Primary.Left + 200), ($Primary.Top + 150))
     Wait-Until 'hide after leaving' { (Bounds $Bar).Top -ge $Primary.Bottom - 2 }
     Pass 'Floating auto-hide, delayed edge reveal, rounded region and hide after leave'
@@ -429,9 +468,14 @@ try {
     Write-Preferences $Preferences
     $PointerMonitor = $AllScreens | Where-Object { !$_.Primary } | Select-Object -First 1
     if (!$PointerMonitor) { $PointerMonitor = [Windows.Forms.Screen]::PrimaryScreen }
-    $Work = $PointerMonitor.WorkingArea
-    $CursorX = $Work.Left + [int]($Work.Width * 0.67)
-    $CursorY = $Work.Top + [int]($Work.Height * 0.37)
+    $ScreenBounds = $PointerMonitor.Bounds
+    $CursorX = $ScreenBounds.Left + [int]($ScreenBounds.Width * 0.67)
+    $CursorY = $ScreenBounds.Top + [int]($ScreenBounds.Height * 0.37)
+    $PointerBar = if ($PointerMonitor.Primary) { $Bar } else { $Secondary }
+    Wait-Until 'Alt+Tab monitor work area is settled' {
+        $NativeWork = [LightbarTest]::WorkArea($CursorX, $CursorY)
+        $PointerBar -eq $Zero -or $NativeWork.Bottom -eq (Bounds $PointerBar).Top
+    }
     $null = [LightbarTest]::SetCursorPos($CursorX, $CursorY)
     $null = [LightbarTest]::Activate($One.Handle)
     Wait-Until 'first fixture foreground' { [LightbarTest]::GetForegroundWindow() -eq $One.Handle }
@@ -443,8 +487,9 @@ try {
     $Rect = Bounds $Overlay
     $Width = $Rect.Right - $Rect.Left
     $Height = $Rect.Bottom - $Rect.Top
-    $ExpectedX = $Work.Left + ([Math]::Max(0, $Work.Width - $Width) -shr 1)
-    $ExpectedY = $Work.Top + ([Math]::Max(0, $Work.Height - $Height) -shr 1)
+    $Work = [LightbarTest]::WorkArea($CursorX, $CursorY)
+    $ExpectedX = $Work.Left + ([Math]::Max(0, $Work.Right - $Work.Left - $Width) -shr 1)
+    $ExpectedY = $Work.Top + ([Math]::Max(0, $Work.Bottom - $Work.Top - $Height) -shr 1)
     if ($Rect.Left -ne $ExpectedX -or [Math]::Abs($Rect.Top - $ExpectedY) -gt 3) {
         throw "Alt+Tab was not centered on the pointer's display. Wanted $ExpectedX,$ExpectedY and found $($Rect.Left),$($Rect.Top)."
     }

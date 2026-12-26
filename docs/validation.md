@@ -1,5 +1,11 @@
 # Lightbar validation
 
+## Lightbar 0.3.5 follow-up
+
+The Windows x64 build passed 202 unit tests, with four upstream tests ignored. Lightbar Start opened Windhawk using its registered Windows shortcut. CaptureGuard's desktop shortcut pointed to a deleted folder. With the shortcut corrected, CaptureGuard started. Windows reported that its existing window was hung. After the user authorized a restart, the repaired shortcut opened a visible, responsive CaptureGuard window.
+
+The release desktop suite measured outward movement on both sides of the selected app while its center stayed fixed. Both neighbors returned to their original sizes and positions after the pointer left. Settings, auto-hide, borderless fullscreen, Alt+Tab, watchdog recovery and Explorer restoration passed on two 96 DPI displays. The portable ZIP and setup extracted identical binaries and license files.
+
 ## Lightbar 0.3.4 follow-up
 
 The Windows x64 build passed 201 unit tests, with four upstream tests ignored. A Windows Explorer resource check returned distinct 24 px and 48 px icons for the switcher label and preview fallback at 96 DPI.

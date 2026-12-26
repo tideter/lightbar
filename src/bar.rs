@@ -183,6 +183,10 @@ fn lead(vertical: bool, r: &RECT) -> i32 {
     if vertical { r.top } else { r.left }
 }
 
+fn Trail(Vertical: bool, Rect: &RECT) -> i32 {
+    along(Vertical, Rect.right, Rect.bottom)
+}
+
 /// Mitte eines Rechtecks entlang der Leiste.
 fn mid(vertical: bool, r: &RECT) -> i32 {
     if vertical { (r.top + r.bottom) / 2 } else { (r.left + r.right) / 2 }
@@ -1175,7 +1179,7 @@ unsafe fn hit_at(hwnd: HWND, x: i32, y: i32) -> Hit {
     if inside(&l.taskview, x, y) {
         return Hit::TaskView;
     }
-    if let Some(i) = l.tasks.iter().position(|r| inside(r, x, y)) {
+    if let Some(i) = DockTaskAt(hwnd, &l.tasks, x, y) {
         return Hit::Task(i);
     }
     if let Some(i) = l.tray.iter().position(|r| inside(r, x, y)) {
@@ -1356,6 +1360,7 @@ struct DockIcon {
     Icon: HICON,
     SourceSize: i32,
     Size: f32,
+    Offset: f32,
     Visible: bool,
 }
 
@@ -1386,6 +1391,59 @@ fn AppIconBounds(Rect: &RECT, Dpi: u32, Limit: i32) -> (i32, i32) {
 fn DockWeight(Distance: usize) -> f32 {
     let Progress = (1.0 - Distance as f32 / 2.4).max(0.0);
     Progress * Progress * (3.0 - 2.0 * Progress)
+}
+
+fn DockDisplacement(Index: usize, Selected: usize, Growth: f32, SelectedGrowth: f32) -> f32 {
+    match Index.cmp(&Selected) {
+        std::cmp::Ordering::Equal => 0.0,
+        Direction => {
+            let Sign = if Direction == std::cmp::Ordering::Less { -1.0 } else { 1.0 };
+            Sign * (SelectedGrowth * 0.50 + Growth * 0.35) * DockWeight(Index.abs_diff(Selected) - 1)
+        }
+    }
+}
+
+fn DockSizes(Rect: &RECT, Dpi: u32, Base: i32, Magnification: i32) -> (i32, i32) {
+    let (Normal, Limit) = AppIconBounds(Rect, Dpi, Base);
+    let Max = ((Normal * (100 + Magnification) + 50) / 100).clamp(Normal, Limit);
+    (Normal, Max)
+}
+
+fn DockBoundaries(Layout: &Layout, Vertical: bool, Content: RECT) -> (i32, i32) {
+    let Start = lead(Vertical, &Content);
+    let End = Trail(Vertical, &Content);
+    let Some((First, Last)) = Layout.tasks.first().zip(Layout.tasks.last()) else { return (Start, End); };
+    let Controls = [&Layout.start, &Layout.search, &Layout.taskview, &Layout.taskmgr, &Layout.usage,
+        &Layout.kbd, &Layout.status, &Layout.clock, &Layout.desktop];
+    Controls.into_iter().chain(&Layout.tray).chain(Layout.more.iter()).chain(Layout.chevron.iter())
+        .filter(|Rect| Rect.right > Rect.left && Rect.bottom > Rect.top)
+        .fold((Start, End), |(Start, End), Rect| {
+            let Before = Trail(Vertical, Rect);
+            let After = lead(Vertical, Rect);
+            (if Before <= lead(Vertical, First) { Start.max(Before) } else { Start },
+                if After >= Trail(Vertical, Last) { End.min(After) } else { End })
+        })
+}
+
+fn DockOffset(Bar: HWND, Slot: &str) -> i32 {
+    DOCK_HOVER.with(|Hover| Hover.borrow().as_ref().filter(|Hover| Hover.Bar == Bar)
+        .and_then(|Hover| Hover.Icons.get(Slot)).map_or(0, |Icon| Icon.Offset.round() as i32))
+}
+
+fn DockTaskAt(Bar: HWND, Tasks: &[RECT], X: i32, Y: i32) -> Option<usize> {
+    DOCK_HOVER.with(|Hover| {
+        let Hover = Hover.borrow();
+        if let Some(Hover) = Hover.as_ref().filter(|Hover| Hover.Bar == Bar && !Hover.Icons.is_empty()) {
+            let Vertical = crate::display::edge().vertical();
+            let Position = along(Vertical, X, Y);
+            return with(|State| Tasks.iter().zip(&State.groups).enumerate().filter_map(|(Index, (Rect, Group))| {
+                let Offset = Hover.Icons.get(&Group.slot).map_or(0, |Icon| Icon.Offset.round() as i32);
+                let Rect = shifted(Vertical, Rect, Offset);
+                inside(&Rect, X, Y).then(|| (Position.abs_diff(mid(Vertical, &Rect)), Index))
+            }).min().map(|(_, Index)| Index)).flatten();
+        }
+        Tasks.iter().position(|Rect| inside(Rect, X, Y))
+    })
 }
 
 unsafe fn ClearDockHover(Bar: HWND) {
@@ -1447,6 +1505,12 @@ unsafe fn StepDockHover(Bar: HWND) {
     };
     let Config = crate::preferences::Get();
     let Dpi = bar_dpi(Bar);
+    let Vertical = crate::display::edge().vertical();
+    let mut Client: RECT = zeroed();
+    GetClientRect(Bar, &mut Client);
+    let (Width, Height, X, Y) = ContentSize(Bar, Client.right, Client.bottom);
+    let Content = RECT { left: X, top: Y, right: X + Width, bottom: Y + Height };
+    let (Start, End) = DockBoundaries(&Layout, Vertical, Content);
     let Base = px(Dpi, Geometry::From(&Config).Metrics(bar_size()).icon);
     let Animate = animations_enabled();
     let mut Sources = Vec::new();
@@ -1455,30 +1519,42 @@ unsafe fn StepDockHover(Bar: HWND) {
         let mut Hover = Hover.borrow_mut();
         let Some(Hover) = Hover.as_mut().filter(|Hover| Hover.Bar == Bar) else { return false; };
         let Selected = Hover.Selected.filter(|&Selected| Selected < Layout.tasks.len());
+        let SelectedGrowth = Selected.map_or(0.0, |Index| {
+            let (Normal, Max) = DockSizes(&Layout.tasks[Index], Dpi, Base, Config.Magnification);
+            (Max - Normal).max(0) as f32
+        });
         for Icon in Hover.Icons.values_mut() { Icon.Visible = false; }
         let mut Running = false;
         with(|State| {
             for (Index, (Group, Rect)) in State.groups.iter().zip(&Layout.tasks).enumerate() {
-                let (Normal, Limit) = AppIconBounds(Rect, Dpi, Base);
-                let Max = ((Normal * (100 + Config.Magnification) + 50) / 100).min(Limit);
+                let (Normal, Max) = DockSizes(Rect, Dpi, Base, Config.Magnification);
                 let Weight = Selected.map_or(0.0, |Selected| DockWeight(Index.abs_diff(Selected)));
                 let Target = Normal as f32 + (Max - Normal).max(0) as f32 * Weight;
-                if Target.round() <= Normal as f32 && !Hover.Icons.contains_key(&Group.slot) { continue; }
+                let Displacement = Selected.map_or(0.0, |Selected| DockDisplacement(Index, Selected, Target - Normal as f32, SelectedGrowth))
+                    .clamp((Start - lead(Vertical, Rect)).min(0) as f32, (End - Trail(Vertical, Rect)).max(0) as f32);
+                if Target.round() <= Normal as f32 && Displacement.round() == 0.0 && !Hover.Icons.contains_key(&Group.slot) { continue; }
                 let Icon = Hover.Icons.entry(Group.slot.clone()).or_insert(DockIcon {
-                    Icon: null_mut(), SourceSize: 0, Size: Normal as f32, Visible: false,
+                    Icon: null_mut(), SourceSize: 0, Size: Normal as f32, Offset: 0.0, Visible: false,
                 });
                 let Previous = Icon.Size.round();
+                let PreviousOffset = Icon.Offset.round() as i32;
                 if Animate {
                     approach(&mut Icon.Size, Target, 0.38, 0.35, &mut Running);
+                    approach(&mut Icon.Offset, Displacement, 0.38, 0.35, &mut Running);
                 } else {
                     Icon.Size = Target;
+                    Icon.Offset = Displacement;
                 }
-                if Previous != Icon.Size.round() {
+                let Offset = Icon.Offset.round() as i32;
+                if Previous != Icon.Size.round() || PreviousOffset != Offset {
+                    let mut Moved: RECT = zeroed();
+                    UnionRect(&mut Moved, &shifted(Vertical, Rect, PreviousOffset), &shifted(Vertical, Rect, Offset));
                     let PreviousDirty = Dirty;
-                    UnionRect(&mut Dirty, &PreviousDirty, Rect);
+                    UnionRect(&mut Dirty, &PreviousDirty, &Moved);
                 }
-                Icon.Visible = Icon.Size.round() > Normal as f32 || Target.round() > Normal as f32;
-                if Icon.Visible && Icon.SourceSize != Max && Max > Normal {
+                let Enlarged = Icon.Size.round() > Normal as f32 || Target.round() > Normal as f32;
+                Icon.Visible = Enlarged || Offset != 0 || Displacement.round() != 0.0;
+                if Enlarged && Icon.SourceSize != Max && Max > Normal {
                     Icon.SourceSize = Max;
                     Sources.push((Group.slot.clone(), Group.key.clone(), Group.exe.clone(), Group.windows.first().copied(), Max));
                 }
@@ -2330,7 +2406,11 @@ unsafe fn rect_of(hwnd: HWND, hit: Hit) -> Option<RECT> {
     let (l, tray) = current_layout(hwnd)?;
     match hit {
         Hit::Start => Some(l.start),
-        Hit::Task(i) => l.tasks.get(i).copied(),
+        Hit::Task(i) => {
+            let Rect = l.tasks.get(i)?;
+            let Offset = with(|State| State.groups.get(i).map(|Group| DockOffset(hwnd, &Group.slot))).flatten().unwrap_or(0);
+            Some(shifted(crate::display::edge().vertical(), Rect, Offset))
+        }
         Hit::Tray(i) => tray.iter().position(|t| t.0 == i).map(|p| l.tray[p]),
         Hit::Chevron => l.chevron,
         Hit::More => l.more,
@@ -3045,7 +3125,8 @@ pub fn ui_elements() -> Vec<UiElement> {
                 1 => window_title(g.windows[0]),
                 n => tf!("{n} Fenster", "{n} windows"),
             };
-            push(Hit::Task(i), format!("app:{}", g.slot), group_name(g), &state, r);
+            let Rect = shifted(crate::display::edge().vertical(), &r, DockOffset(hwnd, &g.slot));
+            push(Hit::Task(i), format!("app:{}", g.slot), group_name(g), &state, Rect);
         }
         if let Some(r) = l.more {
             push(Hit::More, "more".into(), t!("Weitere Apps", "More apps").into(), t!("Apps, die in der Leiste keinen Platz haben", "Apps that do not fit on the taskbar"), r);
@@ -5332,7 +5413,7 @@ unsafe fn paint(hwnd: HWND) {
             // Weich nachrutschende Position (entlang der Leiste).
             let rel = lead(vertical, base) - lead(vertical, &l.start);
             let d = if slide { anim_x.map(|x| x.round() as i32 - rel).unwrap_or(0) } else { 0 };
-            let mut r = shifted(vertical, base, d);
+            let mut r = shifted(vertical, base, d + DockOffset(hwnd, slot));
             // Gezogener Button klebt am Mauszeiger (senkrecht nur in y).
             let is_dragged = dragged.as_ref().is_some_and(|(did, _)| did == id);
             if let Some((_, pos)) = dragged.as_ref().filter(|_| is_dragged) {
@@ -6820,6 +6901,16 @@ mod tests {
         assert_eq!(Center, 1.0);
         assert!(Center > Neighbor && Neighbor > Second && Second > 0.0);
         assert_eq!(DockWeight(3), 0.0);
+    }
+
+    #[test]
+    fn DockSpreadsBothSidesFromTheSelectedSlot() {
+        let Left = DockDisplacement(2, 3, 10.0, 20.0);
+        let Right = DockDisplacement(4, 3, 10.0, 20.0);
+        assert_eq!(Left, -Right);
+        assert!(Right > DockDisplacement(5, 3, 2.0, 20.0));
+        assert_eq!(DockDisplacement(3, 3, 20.0, 20.0), 0.0);
+        assert_eq!(DockDisplacement(7, 3, 0.0, 20.0), 0.0);
     }
 
     #[test]
