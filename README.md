@@ -7,7 +7,7 @@ Lightbar is a native Rust, Win32 and GDI taskbar and Start menu replacement for 
 - **Portable**. Extract the Windows x64 ZIP and run lightbar.exe. Keep lightbar-settings.exe beside it.
 - **Install**. Run the optional setup executable or Install-Lightbar.cmd from the ZIP. Start Lightbar again from the Start menu or by running lightbar.exe directly. Enable optional sign-in startup under **Lightbar actions** in Settings.
 - **Customize**. Right-click the empty taskbar and choose **Taskbar settings**, or run lightbar-settings.exe. Settings apply as you edit them. Hold Shift while right-clicking the empty taskbar to open the advanced menu.
-- **Quit**. Choose **Quit Lightbar** under **Lightbar actions** in Settings or from the advanced menu. Lightbar stays closed for the rest of the session unless you start it again. Use lightbar.exe --restore to bring back the Windows taskbar if needed.
+- **Quit**. Right-click empty taskbar space and choose **Quit Lightbar**. Lightbar stays closed for the rest of the session unless you start it again. Use lightbar.exe --restore to bring back the Windows taskbar if needed.
 
 Start stays at the leading edge, applications default to left alignment, and the tray and clock are at the trailing edge. The Task Manager button, CPU meter, custom Alt+Tab and hover magnification are opt-in. Auto-hide follows the Windows preference initially. The Settings app can select its own mode, reveal and hide delays, slide duration, floating inset, and fullscreen reveal policy.
 

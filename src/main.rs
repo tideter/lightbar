@@ -33,6 +33,7 @@ mod quick;
 mod settings;
 mod shell;
 mod start;
+mod steam;
 mod taskband;
 mod status;
 mod tooltip;

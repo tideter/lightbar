@@ -1,5 +1,11 @@
 # Lightbar validation
 
+## Lightbar 0.3.6 follow-up
+
+The Windows x64 build passed 203 unit tests, with four upstream tests ignored. A pinned Steam launcher and its existing helper-owned window appeared as one taskbar button. That button restored both a minimized Steam window and a window temporarily hidden for the test. The live Steam process was unelevated. The elevated relaunch path uses the Windows consent prompt when Steam has no restorable window.
+
+A live check selected Quit Lightbar in the normal taskbar context menu, confirmed Lightbar exited, and verified the Windows taskbar returned. The portable ZIP and setup extracted identical binaries and license files.
+
 ## Lightbar 0.3.5 follow-up
 
 The Windows x64 build passed 202 unit tests, with four upstream tests ignored. Lightbar Start opened Windhawk using its registered Windows shortcut. CaptureGuard's desktop shortcut pointed to a deleted folder. With the shortcut corrected, CaptureGuard started. Windows reported that its existing window was hung. After the user authorized a restart, the repaired shortcut opened a visible, responsive CaptureGuard window.

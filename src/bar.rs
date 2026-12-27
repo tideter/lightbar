@@ -1670,6 +1670,7 @@ unsafe fn refresh_inner(hwnd: HWND, refetch: Option<HWND>) {
     for &h in &order {
         let e = info.entry(h as usize).or_insert_with(|| {
             let (exe, package) = process_info(h);
+            let exe = exe.as_deref().and_then(crate::steam::ClientExe).or(exe);
             WinInfo { exe, package, explicit: None }
         });
         // Ausdrückliche AUMID frisch lesen (nur die Fenster-Eigenschaft, kein
@@ -1701,7 +1702,10 @@ unsafe fn refresh_inner(hwnd: HWND, refetch: Option<HWND>) {
     }
     for (pi, pin) in pins.iter().enumerate() {
         if claimed[pi].is_none() {
-            claimed[pi] = (0..grouped.len()).find(|&gi| !taken(&claimed, gi) && pin_matches(pin, &grouped[gi].0, grouped[gi].1.as_deref(), grouped[gi].2));
+            let PinExe = pin.strip_prefix("exe:").or_else(|| hints.get(pin).map(String::as_str));
+            claimed[pi] = (0..grouped.len()).find(|&gi| !taken(&claimed, gi) &&
+                (pin_matches(pin, &grouped[gi].0, grouped[gi].1.as_deref(), grouped[gi].2) ||
+                    crate::steam::MatchesPin(PinExe, &grouped[gi].0, grouped[gi].1.as_deref())));
         }
     }
     for (pi, pin) in pins.iter().enumerate() {
@@ -2040,6 +2044,9 @@ unsafe fn front_window_of(windows: &[HWND]) -> Option<HWND> {
 /// Klick auf einen Gruppen-Button wie bei Windows: starten, aktivieren,
 /// minimieren – oder bei mehreren Fenstern durch die Fenster blättern.
 unsafe fn click_group(g: &Group) {
+    if g.windows.iter().all(|&Window| IsWindowVisible(Window) == 0) && crate::steam::OpenExisting(g.exe.as_deref()) {
+        return;
+    }
     match g.windows.len() {
         0 => launch(g),
         1 => {
@@ -2179,10 +2186,13 @@ unsafe fn bar_menu(hwnd: HWND) {
         Item::Cmd(1, t!("Task-Manager", "Task Manager")),
         Item::Sep,
         Item::Cmd(2, t!("Taskleisteneinstellungen", "Taskbar settings")),
+        Item::Sep,
+        Item::Cmd(3, t!("Lightbar beenden", "Quit Lightbar")),
     ];
     match menus::popup(hwnd, &Items) {
         1 => shell_open("taskmgr.exe", "", SW_SHOWNORMAL),
         2 => OpenSettings(),
+        3 => { PostMessageW(self::hwnd(), WM_CLOSE, 0, 0); }
         _ => {}
     }
 }

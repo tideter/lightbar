@@ -32,6 +32,22 @@ public static class LightbarTest {
         return found;
     }
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wp, IntPtr lp);
+    [DllImport("user32.dll", EntryPoint="SendMessageW")] private static extern IntPtr MenuMessage(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp);
+    [DllImport("user32.dll")] private static extern int GetMenuItemCount(IntPtr menu);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetMenuString(IntPtr menu, uint index, System.Text.StringBuilder text, int length, uint flags);
+    [DllImport("user32.dll")] private static extern bool GetMenuItemRect(IntPtr window, IntPtr menu, uint index, out Rect rect);
+    public static Rect FindQuit(IntPtr popup) {
+        IntPtr menu = MenuMessage(popup, 0x01E1, IntPtr.Zero, IntPtr.Zero);
+        int count = GetMenuItemCount(menu);
+        for (uint index = 0; index < count; index++) {
+            var label = new System.Text.StringBuilder(100);
+            GetMenuString(menu, index, label, label.Capacity, 0x400);
+            string name = label.ToString();
+            Rect rect;
+            if ((name == "Quit Lightbar" || name == "Lightbar beenden") && GetMenuItemRect(IntPtr.Zero, menu, index, out rect)) return rect;
+        }
+        throw new InvalidOperationException("Quit Lightbar is missing from the taskbar menu.");
+    }
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr hwnd, uint message, IntPtr wp, string text);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
@@ -402,6 +418,7 @@ try {
         }
         Pass 'Dock magnification stays anchored while the pointer moves within the selected app'
         $null = [LightbarTest]::SetCursorPos($Primary.Left + 200, $Primary.Top + 150)
+        $null = [LightbarTest]::PostMessage($Bar, 0x02A3, $Zero, $Zero)
         Wait-Until 'neighbor icons return to their normal size and position' {
             $Restored = @(App-Slots $BarUi)
             $Restored[0].Left -eq $Slots[0].Left -and $Restored[2].Left -eq $Slots[2].Left -and
@@ -599,7 +616,25 @@ try {
         $Owner -ne 0 -and $Owner -ne $BarProcess.Id -and [LightbarTest]::IsWindowVisible($NewBar)
     } 16000
     Pass 'Watchdog recovers from forced taskbar termination'
-    Stop-Bar
+    $Bar = [LightbarTest]::FindWindow('Shell_TrayWnd', 'Rust Taskbar')
+    $Docked = Bounds $Bar
+    $MenuX = [int](($Docked.Right - $Docked.Left) * 0.70)
+    $MenuY = ($Docked.Bottom - $Docked.Top) -shr 1
+    $null = [LightbarTest]::SetCursorPos($Docked.Left + $MenuX, $Docked.Top + $MenuY)
+    Key 0x10 $true
+    $null = [LightbarTest]::PostMessage($Bar, 0x0205, $Zero, [IntPtr](($MenuY -shl 16) -bor $MenuX))
+    [uint32]$BarOwner = 0
+    $null = [LightbarTest]::GetWindowThreadProcessId($Bar,[ref]$BarOwner)
+    Wait-Until 'normal taskbar context menu opens' {
+        $Menu = [LightbarTest]::FindByClass('#32768')
+        [uint32]$MenuOwner = 0
+        $null = [LightbarTest]::GetWindowThreadProcessId($Menu,[ref]$MenuOwner)
+        $MenuOwner -eq $BarOwner -and [LightbarTest]::IsWindowVisible($Menu)
+    }
+    $Quit = [LightbarTest]::FindQuit([LightbarTest]::FindByClass('#32768'))
+    Click-At ([int](($Quit.Left + $Quit.Right) / 2)) ([int](($Quit.Top + $Quit.Bottom) / 2))
+    Wait-Until 'taskbar menu Quit stops Lightbar' { [LightbarTest]::FindWindow('Shell_TrayWnd', 'Rust Taskbar') -eq $Zero }
+    Pass 'Quit Lightbar is available in the normal taskbar menu and stops Lightbar'
     Wait-Until 'Explorer taskbar restored' {
         $Window = [LightbarTest]::FindByClass('Shell_TrayWnd')
         [LightbarTest]::IsWindowVisible($Window)
