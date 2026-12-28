@@ -89,6 +89,7 @@ const TIMER_START_ICON: usize = 16;
 const TIMER_FOREGROUND_LOCATION: usize = 17;
 const TIMER_NATIVE_START: usize = 18;
 const TIMER_DOCK_HOVER: usize = 19;
+const TIMER_START_POSITION: usize = 20;
 const WM_EXPLORER_SHOWN: u32 = WM_APP + 62;
 const WM_SETTINGS_ACTION: u32 = WM_APP + 63;
 pub const WM_NATIVE_START_KEY: u32 = WM_APP + 64;
@@ -1262,9 +1263,13 @@ pub(crate) unsafe fn exe_of(h: HWND) -> Option<String> {
 /// exe (kleingeschrieben) und Paket-AUMID des Prozesses hinter einem Fenster –
 /// mit einem einzigen OpenProcess.
 unsafe fn process_info(h: HWND) -> (Option<String>, Option<String>) {
-    use windows_sys::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
     let mut pid = 0u32;
     GetWindowThreadProcessId(h, &mut pid);
+    ProcessIdentity(pid)
+}
+
+pub(crate) unsafe fn ProcessIdentity(pid: u32) -> (Option<String>, Option<String>) {
+    use windows_sys::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
     let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
     if proc.is_null() {
         return (None, None);
@@ -2495,6 +2500,28 @@ unsafe fn wheel_volume(hwnd: HWND, delta: i32) {
     }
 }
 
+unsafe fn WheelAppVolume(Bar: HWND, Index: usize, Group: &Group, Delta: i32) {
+    let Pids: Vec<u32> = Group.windows.iter().map(|&Window| {
+        let mut Pid = 0;
+        GetWindowThreadProcessId(Window, &mut Pid);
+        Pid
+    }).filter(|&Pid| Pid != 0).collect();
+    let AppId = Group.key.strip_prefix("aumid:").filter(|Id| Id.contains('!'));
+    let Exe = Group.exe.as_deref().filter(|Exe| !Exe.ends_with("\\applicationframehost.exe"));
+    let Level = crate::audio::ChangeAppVolume(&Pids, Exe, AppId, Delta as f32 * (0.02 / WHEEL_DELTA as f32));
+    let Name = group_name(Group);
+    let Label = match Level {
+        Some((Low, High)) if Low != High => format!("{Name}: {Low}–{High}%"),
+        Some((Level, _)) => format!("{Name}: {Level}%"),
+        None => tf!("{Name}: keine Audiositzung", "{Name}: no audio session"),
+    };
+    KillTimer(Bar, TIMER_TIP);
+    crate::preview::hide();
+    if let Some(Rect) = rect_of(Bar, Hit::Task(Index)) {
+        crate::tooltip::show(&Label, element_anchor(Bar, Rect), bar_dpi(Bar));
+    }
+}
+
 /// Mausrad über einer App mit mehreren Fenstern: durchblättern.
 unsafe fn cycle_group(g: &Group, forward: bool) {
     if g.windows.len() < 2 {
@@ -2654,6 +2681,11 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
     if event == EVENT_OBJECT_SHOW && crate::shell::OwnsExplorerBar(h) {
         PostMessageW(self::hwnd(), WM_EXPLORER_SHOWN, 0, 0);
         return;
+    }
+    if NativeStartEnabled() && matches!(event, EVENT_OBJECT_SHOW | EVENT_SYSTEM_FOREGROUND)
+        && crate::native_start::VisiblePanel(h)
+    {
+        SetTimer(self::hwnd(), TIMER_START_POSITION, 210, None);
     }
     if event == EVENT_OBJECT_SHOW && !is_task_window(h) {
         return;
@@ -3972,6 +4004,7 @@ pub(crate) unsafe fn StartClick() {
         crate::shell::ensure_hidden();
         send_keys(&[(VK_LWIN, false), (VK_LWIN, true)]);
         SetTimer(hwnd(), TIMER_NATIVE_START, 130, None);
+        SetTimer(hwnd(), TIMER_START_POSITION, 310, None);
     } else {
         crate::start::toggle(false);
     }
@@ -5964,6 +5997,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_NATIVE_START_KEY => {
             crate::shell::ensure_hidden();
             SetTimer(self::hwnd(), TIMER_NATIVE_START, 130, None);
+            SetTimer(self::hwnd(), TIMER_START_POSITION, 310, None);
             0
         }
         WM_EXPLORER_SHOWN => {
@@ -5974,6 +6008,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             KillTimer(hwnd, TIMER_NATIVE_START);
             crate::shell::ensure_hidden();
             FinishTakeover();
+            0
+        }
+        WM_TIMER if wp == TIMER_START_POSITION => {
+            KillTimer(hwnd, TIMER_START_POSITION);
+            if NativeStartEnabled() { crate::native_start::Align(); }
             0
         }
         WM_TIMER if wp == TIMER_REHIDE => {
@@ -6367,7 +6406,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Hit::Status => wheel_volume(hwnd, delta),
                 Hit::Task(i) => {
                     if let Some(g) = with(|s| s.groups.get(i).cloned()).flatten() {
-                        cycle_group(&g, delta < 0);
+                        if crate::preferences::Get().AppWheelVolume && GetKeyState(VK_SHIFT as i32) >= 0 {
+                            if delta != 0 { WheelAppVolume(hwnd, i, &g, delta); }
+                        } else {
+                            cycle_group(&g, delta < 0);
+                        }
                     }
                 }
                 _ => {}

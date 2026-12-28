@@ -17,6 +17,8 @@ Lightbar imports Explorer's pinned taskbar apps in their saved order when its ow
 
 A running app with a matching Windows media session gets Previous, Play or Pause, and Next controls below its live thumbnail. The **Auto-hide and Hover** page contains the media control toggle.
 
+Scroll over an app icon to adjust its Windows mixer volume. Hold Shift while scrolling to cycle that app's windows. The **Auto-hide and Hover** page lets you turn off app volume scrolling.
+
 Settings import and export use JSON. The configuration stores local icon paths, so keep the files accessible after importing on another machine. The Start icon supports PNG, GIF, ICO, SVG, WebP and JPEG, with separate normal, hover and pressed files. GIFs have a bounded frame cache. SVGs render from local vector content. The new options use taskbar.json under %APPDATA%\Lightbar. Existing Lightbar settings, pins and monitor preferences continue to use their existing files.
 
 The [validation report](docs/validation.md) records measured idle usage and live test coverage.

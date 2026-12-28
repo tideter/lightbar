@@ -15,7 +15,7 @@ use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::core::{Interface, IUnknown, GUID, HRESULT, PCWSTR};
-use windows::Win32::Media::Audio::{eCapture, eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE};
+use windows::Win32::Media::Audio::{eCapture, eCommunications, eConsole, eMultimedia, eRender, AudioSessionStateExpired, EDataFlow, ERole, IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE};
 use windows::Win32::System::Com::StructuredStorage::{PropVariantToStringAlloc, PropVariantToUInt32};
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ};
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
@@ -141,6 +141,49 @@ const PKEY_AUDIO_ENDPOINT_FORM_FACTOR: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::
 
 unsafe fn enumerator() -> Option<IMMDeviceEnumerator> {
     CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()
+}
+
+pub fn ChangeAppVolume(Pids: &[u32], Exe: Option<&str>, AppId: Option<&str>, Delta: f32) -> Option<(u8, u8)> {
+    if Pids.is_empty() && Exe.is_none() && AppId.is_none() {
+        return None;
+    }
+    unsafe {
+        let Endpoints = enumerator()?.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).ok()?;
+        let mut Matches = std::collections::HashMap::new();
+        let mut Range: Option<(u8, u8)> = None;
+        for Index in 0..Endpoints.GetCount().ok()? {
+            let Ok(Endpoint) = Endpoints.Item(Index) else { continue };
+            let Ok(Manager) = Endpoint.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+            let Ok(Sessions) = Manager.GetSessionEnumerator() else { continue };
+            for Index in 0..Sessions.GetCount().unwrap_or(0) {
+                let Ok(Session) = Sessions.GetSession(Index) else { continue };
+                if Session.GetState().ok() == Some(AudioSessionStateExpired) { continue; }
+                let Ok(Identity) = Session.cast::<IAudioSessionControl2>() else { continue };
+                if Identity.IsSystemSoundsSession().0 == 0 { continue; }
+                let Ok(Pid) = Identity.GetProcessId() else { continue };
+                if Pid == 0 { continue; }
+                let Match = *Matches.entry(Pid).or_insert_with(|| {
+                    if Pids.contains(&Pid) { return true; }
+                    let (Image, Identity) = crate::bar::ProcessIdentity(Pid);
+                    if let Some(AppId) = AppId {
+                        return Identity.is_some_and(|Identity| Identity.eq_ignore_ascii_case(AppId));
+                    }
+                    Exe.zip(Image.as_deref()).is_some_and(|(Exe, Image)| {
+                        Image.eq_ignore_ascii_case(Exe) || crate::steam::ClientExe(Image).is_some_and(|Client| Client.eq_ignore_ascii_case(Exe))
+                    })
+                });
+                if !Match { continue; }
+                let Ok(Control) = Session.cast::<ISimpleAudioVolume>() else { continue };
+                let Ok(Current) = Control.GetMasterVolume() else { continue };
+                let Level = (Current + Delta).clamp(0.0, 1.0);
+                if Control.SetMasterVolume(Level, std::ptr::null()).is_ok() {
+                    let Percent = (Level * 100.0).round() as u8;
+                    Range = Some(Range.map_or((Percent, Percent), |(Low, High)| (Low.min(Percent), High.max(Percent))));
+                }
+            }
+        }
+        Range
+    }
 }
 
 unsafe fn device_id(d: &IMMDevice) -> Option<String> {
@@ -329,6 +372,43 @@ mod tests {
     fn vtable_slot() {
         assert_eq!(std::mem::offset_of!(PolicyConfigVtbl, set_default_endpoint) / std::mem::size_of::<usize>(), 13);
         assert_eq!(std::mem::size_of::<PolicyConfigVtbl>() / std::mem::size_of::<usize>(), 15);
+    }
+
+    #[test]
+    #[ignore = "Requires a Windows playback device"]
+    fn AppWheelChangesAnIsolatedSilentSession() {
+        use windows::Win32::Media::Audio::{IAudioClient, IAudioRenderClient, AUDCLNT_BUFFERFLAGS_SILENT,
+            AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_NOPERSIST};
+        use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+        use windows::Win32::System::Com::CoCreateGuid;
+        let _Com = crate::util::ComGuard::mta();
+        unsafe {
+            let Device = enumerator().unwrap().GetDefaultAudioEndpoint(eRender, eConsole).unwrap();
+            let Master = Device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).unwrap();
+            let MasterBefore = Master.GetMasterVolumeLevelScalar().unwrap();
+            let Client = Device.Activate::<IAudioClient>(CLSCTX_ALL, None).unwrap();
+            let Format = Client.GetMixFormat().unwrap();
+            let Session = CoCreateGuid().unwrap();
+            let Initialized = Client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_NOPERSIST,
+                300_000, 0, Format, Some(&Session));
+            CoTaskMemFree(Some(Format.cast()));
+            Initialized.unwrap();
+            let Volume = Client.GetService::<ISimpleAudioVolume>().unwrap();
+            let Render = Client.GetService::<IAudioRenderClient>().unwrap();
+            let Frames = Client.GetBufferSize().unwrap();
+            Render.GetBuffer(Frames).unwrap();
+            Render.ReleaseBuffer(Frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32).unwrap();
+            Volume.SetMasterVolume(0.40, std::ptr::null()).unwrap();
+            Volume.SetMute(true, std::ptr::null()).unwrap();
+            Client.Start().unwrap();
+
+            assert_eq!(ChangeAppVolume(&[u32::MAX], None, None, 0.02), None);
+            assert_eq!(ChangeAppVolume(&[std::process::id()], None, None, 0.02), Some((42, 42)));
+            assert!((Volume.GetMasterVolume().unwrap() - 0.42).abs() < 0.001);
+            assert!(Volume.GetMute().unwrap().as_bool());
+            assert!((Master.GetMasterVolumeLevelScalar().unwrap() - MasterBefore).abs() < 0.001);
+            Client.Stop().unwrap();
+        }
     }
 
     /// Echte Geräte dieses Rechners, nur lesend; der Umschalter läuft als

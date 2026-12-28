@@ -24,6 +24,7 @@ mod jumplist;
 mod kbd;
 mod keyhook;
 mod menus;
+mod native_start;
 mod preferences;
 mod preview;
 mod preview_media;

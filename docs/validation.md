@@ -1,5 +1,11 @@
 # Lightbar validation
 
+## Lightbar 0.3.7 follow-up
+
+The Windows x64 build passed 205 unit tests. A separate playback-device test moved a private silent WASAPI session from 40% to 42%, kept the session muted and left the master endpoint volume unchanged. The portable ZIP and setup extracted identical binaries and license files.
+
+A desktop check opened Lightbar Start 12 pixels from the left edge with centered app icons. Unit checks cover left-edge placement and Windows Start host identification. The native Windows Start window did not appear during the desktop observation, so its live position remains unverified.
+
 ## Lightbar 0.3.6 follow-up
 
 The Windows x64 build passed 203 unit tests, with four upstream tests ignored. A pinned Steam launcher and its existing helper-owned window appeared as one taskbar button. That button restored both a minimized Steam window and a window temporarily hidden for the test. The live Steam process was unelevated. The elevated relaunch path uses the Windows consent prompt when Steam has no restorable window.

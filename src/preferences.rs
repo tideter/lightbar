@@ -105,6 +105,7 @@ DefinePreferences! {
     ExtraMonitors: bool = true, 8, "Allow taskbars on additional monitors", Toggle;
     Search: i32 = 0, 2, "Taskbar search", Search;
     PreviewMedia: bool = true, 4, "Media controls in previews", Toggle;
+    AppWheelVolume: bool = true, 4, "Scroll over apps to adjust their volume", Toggle;
 }
 
 pub fn ColorRef(Value: &str) -> Option<COLORREF> {
